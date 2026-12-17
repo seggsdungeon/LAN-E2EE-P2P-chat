@@ -41,6 +41,13 @@ def resolve(value):
     return value
 
 
+def stamped(ts, line):
+    """Zeile mit gedimmter Uhrzeit davor (HH:MM; bei aelteren Tagen mit Datum). Text, damit '[...]' im Chat kein Markup wird."""
+    t = time.localtime(ts)
+    fmt = "%H:%M" if time.strftime("%Y%m%d", t) == time.strftime("%Y%m%d") else "%d.%m. %H:%M"
+    return Text.assemble((time.strftime(fmt, t) + " ", "dim"), line)
+
+
 def short(host):
     """Vergleichsform: Hostname ohne Domain (WAP1.corp.local -> wap1), IPv4 unveraendert."""
     host = host.lower()
@@ -202,6 +209,7 @@ class ChatApp(App):
         self.history, self.pending, self.current = {}, {}, None   # pending: Eingabe -> Host
         self.images = {}                                     # Chat-Key -> Pfade empfangener Bilder
         self.outbox = queue.Queue()                          # Sendungen, nacheinander im Hintergrund
+        self.times = {}                                      # Direkt-Chat-Key -> Zeitpunkte parallel zu history
         self.gentries = {}                                   # Gruppen-Chat-Key -> sortierte (ts, autor, seq, zeile)
         self.gseen = {}                                      # Gruppen-Chat-Key -> {(autor, seq)}, gegen Doppelte
         self.local_n = 0                                     # Zaehler fuer lokale Zeilen (Fotos), sortiert nach Zeit
@@ -393,9 +401,11 @@ class ChatApp(App):
             self.local_n += 1
             self._group_entry(key, time.time(), "", self.local_n, line)
         else:
+            now = time.time()
             self.history.setdefault(key, []).append(line)
+            self.times.setdefault(key, []).append(now)
             if key == self.current:
-                self.query_one(RichLog).write(line)
+                self.query_one(RichLog).write(stamped(now, line))
         if key != self.current:
             self.toast(key, line)
 
@@ -413,11 +423,11 @@ class ChatApp(App):
         if key == self.current:
             log = self.query_one(RichLog)
             if i == len(entries) - 1:
-                log.write(line)
+                log.write(stamped(ts, line))
             else:                                            # RichLog kann nur anhaengen: neu schreiben
                 log.clear()
-                for old in self.history[key]:
-                    log.write(old)
+                for e in entries:
+                    log.write(stamped(e[0], e[3]))
 
     @staticmethod
     def _gline(author, me, name, text):
@@ -470,8 +480,12 @@ class ChatApp(App):
         self.query_one("#title", Label).update(self.title_of(key))
         log = self.query_one(RichLog)
         log.clear()
-        for line in self.history.get(key, []):
-            log.write(line)
+        if key.startswith("g:"):
+            stamps = [e[0] for e in self.gentries.get(key, [])]
+        else:
+            stamps = self.times.get(key, [])
+        for ts, line in zip(stamps, self.history.get(key, [])):
+            log.write(stamped(ts, line))
         self.query_one("#msg", Input).focus()
 
     def on_list_view_selected(self, event):

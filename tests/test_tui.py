@@ -67,6 +67,9 @@ class Case(unittest.IsolatedAsyncioTestCase):
     def labels(self):
         return [str(i.query_one(tui.Label).render()) for i in self.app.query_one("#chats").children]
 
+    def shown(self):
+        return ["".join(seg.text for seg in strip) for strip in self.app.query_one(RichLog).lines]
+
 
 class Resolve(unittest.TestCase):
     def test_resolve(self):
@@ -121,6 +124,21 @@ class Chat(Case):
             self.assertEqual(self.app.query_one("#msg").value, "")
             self.assertTrue(await self.until(lambda: ("dm", "alice", "slow one") in self.bob.log, 6))
             self.assertTrue(await self.until(lambda: "me: slow one" in self.app.history[self.bid]))
+
+    async def test_dm_lines_show_time_when_reopened(self):
+        await self.link()
+        self.app.show(self.bid)
+        await self.submit("hi")
+        self.assertTrue(await self.until(lambda: "me: hi" in self.app.history[self.bid]))
+        self.bob.send(self.aid, "yo")
+        self.assertTrue(await self.until(lambda: "bob: yo" in self.app.history[self.bid]))
+        want = [r"^\d\d:\d\d me: hi", r"^\d\d:\d\d bob: yo"]
+        self.assertEqual(len(self.shown()), 2)
+        for line, rx in zip(self.shown(), want):
+            self.assertRegex(line, rx)
+        self.app.show(self.bid)                                               # reopening redraws with the same times
+        for line, rx in zip(self.shown(), want):
+            self.assertRegex(line, rx)
 
     async def test_incoming_dm_badge_bell_popup(self):
         await self.link()
@@ -208,6 +226,16 @@ class GroupSync(Case):
         self.app.group_message(self.gid, mine, "alice", 3, now + 1, "mine", True)
         self.assertEqual(self.app.history[self.key][-1], "me: mine")
 
+    async def test_group_lines_show_time_and_date_for_older_days(self):
+        await self.group_of_three()
+        now = time.time()
+        self.app.group_message(self.gid, self.carol.me, "carol", 2, now, "today [x]", True)
+        self.app.group_message(self.gid, self.carol.me, "carol", 1, now - 3 * 86400, "old", False)
+        old, new = self.shown()
+        self.assertRegex(old, r"^\d\d\.\d\d\. \d\d:\d\d carol: old")      # older day: with date
+        self.assertRegex(new, r"^\d\d:\d\d carol: today \[x\]")               # today: time only, brackets stay literal
+        self.assertEqual(self.app.history[self.key], ["carol: old", "carol: today [x]"])   # stored text has no time
+
     async def test_live_group_message_notifies_once(self):
         await self.group_of_three()
         self.app.show(self.bid)
@@ -238,9 +266,9 @@ class GroupSync(Case):
     async def test_knock_backs_off_and_includes_known_hosts(self):
         await self.group_of_three()
         await self.pilot.pause(1.0)                                           # let the invite/sync traffic of the setup die down
-        calls = []
+        calls = []                                                            # only our app: knock loops of earlier tests' apps keep running
         orig = fake_pipe_send
-        with mock.patch.object(tui.Net, "_pipe_send", lambda s, h, d: (calls.append(h), orig(s, h, d))[1]):
+        with mock.patch.object(tui.Net, "_pipe_send", lambda s, h, d: (calls.append(h) if s is self.app.net else None, orig(s, h, d))[1]):
             self.app.pending.clear(); self.app.pending["nowhere"] = "nowhere"
             self.app.knock_once(); await self.pilot.pause(0.4)
             self.assertEqual(calls, ["nowhere"])                              # members we just heard from are not greeted
