@@ -1,10 +1,9 @@
 # Update LAN-Whisper from git and start the TUI (Windows PowerShell 5.1+ / PowerShell 7).
-# Usage:  .\run.ps1 [name] [tui.py options]     (name defaults to the Windows user name)
+# Usage:  .\run.ps1 [name] [tui.py options]     (name defaults to this computer's host name, set by tui.py)
 # If scripts are blocked:  powershell -ExecutionPolicy Bypass -File .\run.ps1 Alice
 # Other branch:            $env:BRANCH = "main"; .\run.ps1 Alice
 param(
-    [string]$Name = $env:USERNAME,
-    [Parameter(ValueFromRemainingArguments = $true)] [string[]]$Rest
+    [Parameter(ValueFromRemainingArguments = $true)] [string[]]$Rest      # name and tui.py options
 )
 $ErrorActionPreference = "Stop"
 
@@ -30,6 +29,6 @@ Run git pull --ff-only origin $Branch
 Write-Host "== Checking dependencies =="
 Run $py.Source -m pip install -q --disable-pip-version-check textual pynacl
 
-Write-Host "== Starting as $Name =="
-& $py.Source tui.py $Name @Rest
+Write-Host "== Starting =="
+& $py.Source tui.py @Rest
 exit $LASTEXITCODE
