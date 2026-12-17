@@ -1,0 +1,40 @@
+# LAN-Whisper — Projektkontext
+
+E2E-verschlüsselter Chat ausschließlich im lokalen Netzwerk (kein Server, kein Internet).
+Ziel: TUI mit Chatliste links, Unterhaltung rechts, "Add chat" per IP/DNS/MAC/Named-Pipe.
+
+## Dateien
+- `whisper.py` — Kernlogik: Identität (Ed25519, persistent in `~/.lanwhisper/identity.key`),
+  Schlüsseltausch pro Sitzung (X25519/NaCl Box), Discovery per UDP-Multicast (239.255.77.77:47777),
+  Nachrichten per UDP (Port 47778) oder SMB Named Pipe (`\\host\pipe\lanwhisper`).
+  Transport-Adressen sind getaggte Tupel: `("udp", (ip, port))` oder `("pipe", hostname)`.
+- `tui.py` — Textual-Oberfläche. Chatliste links, Verlauf + Eingabe rechts.
+  `Ctrl+N` Add chat (IP/DNS/MAC/Pipe), `Ctrl+T` Fingerprint verifizieren, `Ctrl+Q`/Exit-Button beenden.
+  MAC-Auflösung nur über die ARP-Tabelle (`arp -a` / `ip neigh`), kein aktives Scannen.
+
+## Warum zwei Transportwege
+Im Firmennetz sind zwischen VLANs laut IT nur PING, SMB und RDP freigegeben, UDP wird geblockt
+(python.exe hat sogar eine explizite Block-Regel in der Windows-Firewall). SMB/Named Pipes sind
+dagegen freigegeben, daher läuft der Cross-VLAN-Fall darüber. Gleiches Subnetz nutzt weiterhin UDP
+mit Auto-Discovery.
+
+## Verschlüsselung (unabhängig vom Transport)
+Jede Nachricht wird vor dem Versand mit NaCl `Box` (X25519 + XSalsa20-Poly1305) verschlüsselt;
+der Transport sieht nur noch Ciphertext. Peer-Identität = Ed25519-Fingerprint, manuell verifizierbar
+per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Telefon).
+
+## Bekannte Lücken / offen
+- Named-Pipe-Transport ist nur Windows (per `multiprocessing.connection`, `family="AF_PIPE"`),
+  in der Entwicklungs-Sandbox (Linux) nicht lauffähig getestet — nur der UDP-Pfad wurde
+  automatisiert getestet (zwei lokale Instanzen, Senden/Empfangen/Verify liefen durch).
+  Named-Pipe-Pfad braucht echten Windows-zu-Windows-Test, idealerweise auch über die VLAN-Grenze.
+- Keine Forward Secrecy über einen Neustart hinaus (Sitzungsschlüssel wechselt erst beim Neustart).
+- UDP ist unbestätigt (kein Ack/Retry), Nachrichten können still verloren gehen.
+- Verlauf ist nur im Speicher, geht beim Beenden verloren. Kontakte (`contacts.json`) und
+  Identität/Verified-Liste bleiben in `~/.lanwhisper/` erhalten.
+- Kein Security-Audit; Prototyp-Stand.
+
+## Nächste sinnvolle Schritte
+- Named-Pipe-Transport auf zwei echten Windows-Rechnern testen, danach ggf. über VLAN-Grenze.
+- Optional: Lokale Nachrichtenhistorie persistieren (verschlüsselt auf Platte).
+- Optional: Bestätigungen/Zustellstatus für UDP-Nachrichten.
