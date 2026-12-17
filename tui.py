@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """TUI for whisper.py. Needs: pip install textual pynacl"""
-import argparse, json, re, socket, subprocess, sys, threading, time
+import argparse, base64, json, os, re, socket, subprocess, sys, threading, time
 from pathlib import Path
 
 from textual.app import App, ComposeResult
@@ -42,6 +42,34 @@ def resolve(kind, value):
     return "udp", (info[0][4][0], int(port or MSG_PORT))
 
 
+# Windows-Toast ueber PowerShell (WinRT). Titel/Text kommen aus Umgebungsvariablen, nie aus dem
+# Skripttext, damit Netzwerkdaten nichts einschleusen koennen. Als AppId dient PowerShell selbst.
+TOAST_PS = r"""
+$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+$null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+$t = [System.Security.SecurityElement]::Escape($env:LW_TITLE)
+$b = [System.Security.SecurityElement]::Escape($env:LW_BODY)
+$x = New-Object Windows.Data.Xml.Dom.XmlDocument
+$x.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>")
+$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($x))
+"""
+
+
+def popup(title, body):
+    """Windows-Desktop-Benachrichtigung; auf anderen Systemen oder bei Fehlern still ohne Wirkung."""
+    if sys.platform != "win32":
+        return
+    cmd = base64.b64encode(TOAST_PS.encode("utf-16-le")).decode()
+    try:
+        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", cmd],
+                         env={**os.environ, "LW_TITLE": title[:80], "LW_BODY": body[:200]},
+                         creationflags=0x08000000,                       # CREATE_NO_WINDOW
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
 class Net(Whisper):
     def __init__(self, app, *args):
         super().__init__(*args)
@@ -51,13 +79,13 @@ class Net(Whisper):
         self.app.call_from_thread(self.app.peer_found, pid)
 
     def on_text(self, pid, text):
-        self.app.call_from_thread(self.app.incoming, pid, f"{self.peers[pid]['name']}: {text}")
+        self.app.call_from_thread(self.app.incoming, pid, self.peers[pid]["name"], text)
 
     def on_group(self, gid):
         self.app.call_from_thread(self.app.group_added, gid)
 
     def on_group_text(self, pid, gid, text):
-        self.app.call_from_thread(self.app.incoming, "g:" + gid, f"{self.peers[pid]['name']}: {text}")
+        self.app.call_from_thread(self.app.incoming, "g:" + gid, self.peers[pid]["name"], text)
 
     def on_error(self, text):
         self.app.call_from_thread(self.app.notify, text, severity="error", markup=False)
@@ -145,10 +173,11 @@ class ChatApp(App):
     BINDINGS = [("ctrl+n", "add", "Add chat"), ("ctrl+g", "group", "New group"),
                 ("ctrl+t", "verify", "Verify"), ("ctrl+q", "quit", "Quit")]
 
-    def __init__(self, name, folder, ip, port, bell=True):
+    def __init__(self, name, folder, ip, port, bell=True, popups="name"):
         super().__init__()
         self.args = (name, folder, ip, port)
-        self.bell_on, self.unread = bell, {}                 # unread: Chat-Key -> Anzahl ungelesen
+        self.bell_on, self.popups, self.unread = bell, popups, {}   # unread: Chat-Key -> Anzahl ungelesen
+        self.last_popup = {}                                 # Chat-Key -> Zeitpunkt, gegen Popup-Flut
         self.contacts_file = folder / "contacts.json"
         self.history, self.pending, self.current = {}, {}, None   # pending: target -> address
 
@@ -235,14 +264,27 @@ class ChatApp(App):
         except Exception:
             pass
 
-    def incoming(self, key, line):
+    def incoming(self, key, name, text):
         """Eingehende Nachricht: anzeigen, und wenn man sie nicht gerade liest, als ungelesen markieren."""
-        self.add_line(key, line)
+        self.add_line(key, f"{name}: {text}")
         if key != self.current or not self.app_focus:
             self.unread[key] = self.unread.get(key, 0) + 1
             self.refresh_badges()
             if self.bell_on:
                 self.bell()                                  # Windows Terminal: Ton + blinkende Taskleiste
+            self.desktop_popup(key, name, text)
+
+    def desktop_popup(self, key, name, text):
+        if self.popups == "off" or time.time() - self.last_popup.get(key, 0) < 3:
+            return
+        self.last_popup[key] = time.time()
+        group = self.net.groups[key[2:]]["name"] if key.startswith("g:") else None
+        title = group or name
+        if self.popups == "text":
+            body = f"{name}: {text}" if group else text
+        else:
+            body = f"New message from {name}" if group else "New message"      # Inhalt bleibt im Terminal
+        threading.Thread(target=popup, args=(title, body), daemon=True).start()
 
     def on_app_focus(self):
         if self.unread.pop(self.current, None):
@@ -371,5 +413,7 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=MSG_PORT)
     ap.add_argument("--dir", default=str(Path.home() / ".lanwhisper"))
     ap.add_argument("--no-bell", action="store_true", help="kein Klingelzeichen bei neuen Nachrichten")
+    ap.add_argument("--popups", choices=("off", "name", "text"), default="name",
+                    help="Windows-Popups: off, name (nur Absender, Standard) oder text (mit Nachrichtentext)")
     a = ap.parse_args()
-    ChatApp(a.name, Path(a.dir), a.ip, a.port, bell=not a.no_bell).run()
+    ChatApp(a.name, Path(a.dir), a.ip, a.port, bell=not a.no_bell, popups=a.popups).run()

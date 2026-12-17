@@ -40,7 +40,11 @@ per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Tele
 - Neue Nachricht in einem nicht geöffneten Chat (oder bei unfokussiertem Fenster): `* name [3]` in der
   Chatliste, Zähler im Fenstertitel `LAN-Whisper (3)`, Klingelzeichen (Windows Terminal: Ton + blinkende
   Taskleiste), dazu der bisherige Toast. Zähler verschwinden beim Öffnen des Chats bzw. bei Fokus.
-- `--no-bell` schaltet das Klingelzeichen ab. Keine Desktop-Popups (Nachrichteninhalt bleibt im Terminal).
+- `--no-bell` schaltet das Klingelzeichen ab.
+- Windows-Popups (Toast über `powershell -EncodedCommand`, Titel/Text per Umgebungsvariablen, höchstens
+  einer pro Chat alle 3 s): `--popups name` (Standard, nur Absender/Gruppe, Inhalt bleibt im Terminal),
+  `--popups text` (mit Nachrichtentext), `--popups off`. Unter Linux/macOS ohne Wirkung. Der Toast-Pfad
+  ist nur mit gemocktem Popen getestet, nicht auf echtem Windows.
 - Fokus-Erkennung braucht ein Terminal mit Focus-Reporting (Windows Terminal kann das).
 
 ## Bekannte Lücken / offen
