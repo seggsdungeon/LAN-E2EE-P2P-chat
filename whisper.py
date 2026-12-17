@@ -24,6 +24,7 @@ PIPE_SDDL = "D:(A;;GRGW;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)"
 MAX_WIRE = 100_000                                          # max. Bytes einer Pipe-Nachricht
 MAX_IMAGE = 5 * 1024 * 1024
 CHUNK = 32 * 1024                                           # Bild-Stueck vor Base64
+DOWN_TTL = 60                                               # so lange wird ein Peer nach Sendefehler nicht erneut versucht
 WINDOW = 1024                                               # Replay-Fenster pro Peer (Pakete duerfen sich ueberholen)
 TRANSFER_TTL, MAX_TRANSFERS = 120, 4                        # Bild-Uebertragung: Lebensdauer / offene pro Peer
 EXTS = {"jpeg": (".jpg", ".jpeg"), "png": (".png",), "gif": (".gif",), "webp": (".webp",)}
@@ -134,6 +135,12 @@ class Whisper:
         self.counter = 0
         self.lock = threading.Lock()
         self.sendlocks = {}                                 # pro Peer: Zaehler + Senden am Stueck
+        for old in Path(tempfile.gettempdir()).glob("lanwhisper-*"):   # Reste abgestuerzter Laeufe
+            try:
+                if time.time() - old.stat().st_mtime > 86400:
+                    shutil.rmtree(old, ignore_errors=True)
+            except OSError:
+                pass
         self.imgdir = tempfile.mkdtemp(prefix="lanwhisper-")  # empfangene Bilder, wird bei close() geloescht
         self.transfers = {}                                 # (pid, transfer_id) -> Teil-Uebertragung
         self.tlock = threading.Lock()
@@ -303,6 +310,9 @@ class Whisper:
 
     def _send(self, pid, body):
         """Einen Body fuer genau einen Peer verschluesseln und senden."""
+        if time.time() - self.peers[pid].get("down", 0) < DOWN_TTL:
+            # Ein schlafender Rechner laesst jeden Verbindungsversuch ~20 s haengen und wuerde die ganze Sendeschlange blockieren.
+            raise OSError("peer is offline (last send failed); it is retried when it reappears")
         with self.sendlocks.setdefault(pid, threading.Lock()):   # Zaehler pro Peer streng aufsteigend
             with self.lock:
                 self.counter += 1
@@ -310,7 +320,11 @@ class Whisper:
             peer = self.peers[pid]
             plain = json.dumps({"from": self.me, "to": pid, "n": n, **body})
             data = peer["box"].encrypt(plain.encode())
-            self._wire({"type": "msg", "id": self.me, "data": b64(data)}, peer["addr"])
+            try:
+                self._wire({"type": "msg", "id": self.me, "data": b64(data)}, peer["addr"])
+            except OSError:
+                peer["down"] = time.time()                  # on_hello legt einen frischen Eintrag an und loescht das wieder
+                raise
 
     def send(self, pid, text):
         self._send(pid, {"text": text[:2000]})

@@ -86,6 +86,20 @@ per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Tele
 - Bilder: keine EXIF-Entfernung, keine Vorschau, keine Fortschrittsanzeige.
 - Kein Security-Audit; Prototyp-Stand.
 
+- Hinzufügen per IP/MAC: Antworten und alle weiteren Nachrichten gehen an den Hostnamen, den der Peer
+  selbst im Hello meldet, nicht an die getippte IP. Die "(waiting)"-Zeile bleibt bei IP/MAC-Einträgen stehen
+  (Name passt nie zur IP). SMB über IP nutzt NTLM statt Kerberos und scheitert in Domänen mit NTLM-Einschränkung.
+- Sicherheit: Der `host` im signierten Hello bestimmt, wohin sich dieser Rechner automatisch verbindet
+  (Hello-Antwort, Gruppeneinladungen). Wer die Pipe erreicht, kann ihn auf einen eigenen Host zeigen lassen;
+  dann authentifiziert sich dieser Rechner per SMB/NTLM gegen den Angreifer (Hash abgreifbar/relaybar).
+  Vor dem Einsatz in einem echten Firmennetz bewerten, ggf. nur bekannte Hosts erlauben.
+- Offline-Peers: Nach einem fehlgeschlagenen Senden wird ein Peer 60 s lang nicht erneut versucht (sonst
+  blockiert jeder schlafende Rechner die Sendeschlange ~20 s); ein neues Hello von ihm hebt das sofort auf.
+- Fotos bleiben im Temp-Ordner (`%TEMP%\lanwhisper-*`), wenn das Fenster per X geschlossen wird oder ein
+  Betrachter die Datei offen hält; Reste älter als 24 h werden beim nächsten Start gelöscht.
+- Pipe mit großen Nachrichten (~59 KB pro Chunk, ~160 Verbindungen für ein 5-MB-Foto) ist nur gegen den
+  Fake-Transport getestet, nie über echtes SMB.
+
 ## Nächste sinnvolle Schritte
 - Pipe-Transport, Bildversand und Benachrichtigungen auf zwei echten Windows-Rechnern testen, danach
   ggf. über die VLAN-Grenze.

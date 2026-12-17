@@ -97,6 +97,29 @@ class Groups(Base):
         self.assertEqual(self.c.groups[self.gid]["name"], "team")
 
 
+class Offline(Base):
+    def test_offline_peer_is_not_retried_until_it_reappears(self):
+        gid = self.a.new_group("x", [self.b.me, self.c.me]); self.a.invite_group(gid)
+        self.assertTrue(wait(lambda: gid in self.b.groups and gid in self.c.groups))
+        del fakenet.REG[self.b.host.lower()]                       # b goes to sleep
+        calls = []
+        orig = self.a._pipe_send
+        self.a._pipe_send = lambda h, d: (calls.append(h), orig(h, d))[1]
+        self.assertEqual(self.a.send_group(gid, "1"), [self.b.me])
+        self.assertEqual(calls.count(self.b.host), 1)
+        self.assertEqual(self.a.send_group(gid, "2"), [self.b.me])
+        self.assertEqual(calls.count(self.b.host), 1)              # not tried again
+        with self.assertRaises(OSError):
+            self.a.send(self.b.me, "dm")                           # DMs fail fast too
+        self.assertEqual(calls.count(self.b.host), 1)
+        self.assertTrue(wait(lambda: ("g", "x", "alice", "2") in self.c.log))   # c was not held up
+        fakenet.REG[self.b.host.lower()] = self.b                  # b wakes up and greets us
+        self.b.hello(self.a.host)
+        self.assertTrue(wait(lambda: "down" not in self.a.peers[self.b.me]))
+        self.assertEqual(self.a.send_group(gid, "3"), [])
+        self.assertTrue(wait(lambda: ("g", "x", "alice", "3") in self.b.log))
+
+
 class Images(Base):
     def test_dm_image_roundtrip(self):
         self.a.send_image(self.b.me, imgfile(PNG))
