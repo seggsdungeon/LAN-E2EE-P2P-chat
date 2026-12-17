@@ -36,6 +36,13 @@ per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Tele
 - Offen: keine UI zum Ändern der Mitglieder (Protokoll kann es), jeder bekannte Peer kann dich in eine
   Gruppe einladen (kein Opt-in), Gruppen-Fan-out ist unbestätigt wie UDP, Pipe-Pfad weiterhin ungetestet.
 
+## Benachrichtigungen (TUI)
+- Neue Nachricht in einem nicht geöffneten Chat (oder bei unfokussiertem Fenster): `* name [3]` in der
+  Chatliste, Zähler im Fenstertitel `LAN-Whisper (3)`, Klingelzeichen (Windows Terminal: Ton + blinkende
+  Taskleiste), dazu der bisherige Toast. Zähler verschwinden beim Öffnen des Chats bzw. bei Fokus.
+- `--no-bell` schaltet das Klingelzeichen ab. Keine Desktop-Popups (Nachrichteninhalt bleibt im Terminal).
+- Fokus-Erkennung braucht ein Terminal mit Focus-Reporting (Windows Terminal kann das).
+
 ## Bekannte Lücken / offen
 - Named-Pipe-Transport ist nur Windows (per `multiprocessing.connection`, `family="AF_PIPE"`),
   in der Entwicklungs-Sandbox (Linux) nicht lauffähig getestet — nur der UDP-Pfad wurde

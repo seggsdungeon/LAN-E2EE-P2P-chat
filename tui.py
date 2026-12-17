@@ -51,13 +51,13 @@ class Net(Whisper):
         self.app.call_from_thread(self.app.peer_found, pid)
 
     def on_text(self, pid, text):
-        self.app.call_from_thread(self.app.add_line, pid, f"{self.peers[pid]['name']}: {text}")
+        self.app.call_from_thread(self.app.incoming, pid, f"{self.peers[pid]['name']}: {text}")
 
     def on_group(self, gid):
         self.app.call_from_thread(self.app.group_added, gid)
 
     def on_group_text(self, pid, gid, text):
-        self.app.call_from_thread(self.app.add_line, "g:" + gid, f"{self.peers[pid]['name']}: {text}")
+        self.app.call_from_thread(self.app.incoming, "g:" + gid, f"{self.peers[pid]['name']}: {text}")
 
     def on_error(self, text):
         self.app.call_from_thread(self.app.notify, text, severity="error", markup=False)
@@ -145,9 +145,10 @@ class ChatApp(App):
     BINDINGS = [("ctrl+n", "add", "Add chat"), ("ctrl+g", "group", "New group"),
                 ("ctrl+t", "verify", "Verify"), ("ctrl+q", "quit", "Quit")]
 
-    def __init__(self, name, folder, ip, port):
+    def __init__(self, name, folder, ip, port, bell=True):
         super().__init__()
         self.args = (name, folder, ip, port)
+        self.bell_on, self.unread = bell, {}                 # unread: Chat-Key -> Anzahl ungelesen
         self.contacts_file = folder / "contacts.json"
         self.history, self.pending, self.current = {}, {}, None   # pending: target -> address
 
@@ -213,9 +214,39 @@ class ChatApp(App):
         view = self.query_one("#chats", ListView)
         view.clear()
         for key, text in rows:
-            item = ListItem(Label(text, markup=False))
-            item.key = key                                   # Peer-ID oder "g:<gruppen-id>"
+            item = ListItem(Label(self.row_text(key, text), markup=False))
+            item.key, item.base = key, text                  # key: Peer-ID oder "g:<gruppen-id>"
             view.append(item)
+
+    def row_text(self, key, base):
+        n = self.unread.get(key)
+        return f"* {base} [{n}]" if n else base
+
+    def refresh_badges(self):
+        """Nur die Beschriftungen aktualisieren, damit die Auswahl in der Liste stehen bleibt."""
+        for item in self.query_one("#chats", ListView).children:
+            if getattr(item, "key", None):
+                item.query_one(Label).update(self.row_text(item.key, item.base))
+        total = sum(self.unread.values())
+        title = f"LAN-Whisper ({total})" if total else "LAN-Whisper"
+        self.title = title
+        try:                                                 # Fenster-/Tab-Titel, Windows Terminal zeigt ihn an
+            self._driver.write(f"\x1b]2;{title}\x07")
+        except Exception:
+            pass
+
+    def incoming(self, key, line):
+        """Eingehende Nachricht: anzeigen, und wenn man sie nicht gerade liest, als ungelesen markieren."""
+        self.add_line(key, line)
+        if key != self.current or not self.app_focus:
+            self.unread[key] = self.unread.get(key, 0) + 1
+            self.refresh_badges()
+            if self.bell_on:
+                self.bell()                                  # Windows Terminal: Ton + blinkende Taskleiste
+
+    def on_app_focus(self):
+        if self.unread.pop(self.current, None):
+            self.refresh_badges()
 
     def peer_found(self, pid):
         self.history.setdefault(pid, [])
@@ -242,6 +273,8 @@ class ChatApp(App):
 
     def show(self, key):
         self.current = key
+        if self.unread.pop(key, None):
+            self.refresh_badges()
         self.query_one("#title", Label).update(self.title_of(key))
         log = self.query_one(RichLog)
         log.clear()
@@ -337,5 +370,6 @@ if __name__ == "__main__":
     ap.add_argument("--ip", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=MSG_PORT)
     ap.add_argument("--dir", default=str(Path.home() / ".lanwhisper"))
+    ap.add_argument("--no-bell", action="store_true", help="kein Klingelzeichen bei neuen Nachrichten")
     a = ap.parse_args()
-    ChatApp(a.name, Path(a.dir), a.ip, a.port).run()
+    ChatApp(a.name, Path(a.dir), a.ip, a.port, bell=not a.no_bell).run()
