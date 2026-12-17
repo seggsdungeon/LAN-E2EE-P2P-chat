@@ -17,6 +17,21 @@ from nacl.public import Box, PrivateKey, PublicKey
 from nacl.secret import SecretBox
 from nacl.signing import SigningKey, VerifyKey
 
+VERSION = "0.2.0"
+
+
+def version():
+    """'0.2.0' oder '0.2.0 (abc1234)': der Commit, falls das ein Git-Checkout ist (zeigt, welcher Stand wirklich laeuft)."""
+    try:
+        import subprocess
+        out = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parent,
+                             capture_output=True, text=True, timeout=3)
+        rev = out.stdout.strip() if out.returncode == 0 else ""
+    except Exception:
+        rev = ""
+    return f"{VERSION} ({rev})" if re.fullmatch(r"[0-9a-f]{4,40}", rev) else VERSION
+
+
 PIPE_NAME = r"\\.\pipe\lanwhisper"
 # Standard-ACL einer Named Pipe: Everyone nur LESEN -> entfernte Nutzer bekommen beim
 # Schreiben "WinError 5 Access is denied". Hier: angemeldete Nutzer (AU) duerfen lesen/schreiben,
@@ -881,6 +896,7 @@ class Whisper:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("name", nargs="?", help="Anzeigename (Standard: Hostname dieses Rechners)")
+    ap.add_argument("--version", action="version", version=f"LAN-Whisper {version()}")
     ap.add_argument("--host", help="eigener Hostname/IP, unter dem die Peers dich erreichen (Standard: Hostname)")
     ap.add_argument("--dir", default=str(Path.home() / ".lanwhisper"))
     a = ap.parse_args()

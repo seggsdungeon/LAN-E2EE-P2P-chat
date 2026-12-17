@@ -42,6 +42,7 @@ per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Tele
 - Maximal 4 offene Übertragungen pro Peer, Timeout 120 s.
 - Empfangene Bilder liegen in einem Temp-Verzeichnis, das beim Beenden gelöscht wird.
 - Ctrl+O öffnet das neueste Foto des offenen Chats mit dem Standardprogramm.
+- Version: `VERSION` in whisper.py (aktuell 0.2.0, bei Releases von Hand erhöhen); `version()` hängt den Git-Commit an. Zu sehen in der Seitenleiste und mit `--version`. Sie geht nicht über die Leitung, das Protokoll bleibt unverändert.
 - Jede Chatzeile zeigt die Uhrzeit (HH:MM, bei älteren Tagen mit Datum, gedimmt). Sie wird nur beim Anzeigen davorgesetzt (`stamped()`), `history` bleibt reiner Text. Gruppenzeilen nutzen den Sendezeitpunkt der Nachricht, Direktchats die Ankunftszeit.
 - Offen: keine EXIF-Entfernung, keine Vorschau im Terminal, keine Fortschrittsanzeige.
 - Alte Clients verwerfen die neuen Chunk-Nachrichten stillschweigend.

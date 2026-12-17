@@ -47,6 +47,7 @@ python tui.py NAME [--dir DIR] [--no-bell] [--popups off|name|text]
 ```
 
 - `--dir DIR`: data directory (default `~/.lanwhisper`)
+- `--version`: print the version (and the git commit, if run from a checkout); the TUI shows it at the bottom of the sidebar
 - `--no-bell`: no bell or terminal alert for new messages
 - Every chat line is prefixed with its time (`HH:MM`, with the date for older days).
 - `--popups`: Windows toast notifications. `name` (default) shows only the sender,

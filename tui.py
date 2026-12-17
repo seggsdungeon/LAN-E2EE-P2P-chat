@@ -9,7 +9,7 @@ from textual.screen import ModalScreen
 from rich.text import Text
 from textual.widgets import Button, Input, Label, ListItem, ListView, RichLog, SelectionList
 
-from whisper import Whisper, addr_label, fingerprint
+from whisper import Whisper, addr_label, fingerprint, version
 
 MAC_RE = re.compile(r"[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}")
 HOSTNAME_RE = re.compile(r"[A-Za-z0-9._-]{1,255}")
@@ -192,6 +192,7 @@ class ChatApp(App):
     CSS = """
     #side { width: 32; border-right: solid $primary; }
     #side Button { width: 100%; }
+    #ver { width: 100%; color: $text-muted; text-align: center; }
     RichLog { height: 1fr; }
     AddChat, NewGroup, Verify { align: center middle; }
     #box { width: 60; height: auto; border: solid $primary; padding: 1; background: $surface; }
@@ -216,6 +217,7 @@ class ChatApp(App):
         self.syncing = False
         self.backoff = {}                                    # Host -> (naechster Versuch, Pause) beim Gruessen
         self.knocking = set()                                # Hosts, die gerade gegrueesst werden
+        self.version = version()
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -224,6 +226,7 @@ class ChatApp(App):
                 yield Button("+ New group (ctrl+g)", id="group")
                 yield Button("Verify (ctrl+t)", id="verify")
                 yield ListView(id="chats")
+                yield Label(f"LAN-Whisper v{self.version}", id="ver", markup=False)
                 yield Button("Exit (ctrl+q)", id="exit", variant="error")
             with Vertical():
                 yield Label("No chat selected", id="title", markup=False)
@@ -598,6 +601,7 @@ def parse_args(argv=None):
     ap.add_argument("name", nargs="?", help="Anzeigename (Standard: Hostname dieses Rechners)")
     ap.add_argument("--dir", default=str(Path.home() / ".lanwhisper"))
     ap.add_argument("--no-bell", action="store_true", help="kein Klingelzeichen bei neuen Nachrichten")
+    ap.add_argument("--version", action="version", version=f"LAN-Whisper {version()}")
     ap.add_argument("--popups", choices=("off", "name", "text"), default="name",
                     help="Windows-Popups: off, name (nur Absender, Standard) oder text (mit Nachrichtentext)")
     a = ap.parse_args(argv)

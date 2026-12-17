@@ -83,6 +83,14 @@ class Resolve(unittest.TestCase):
             self.assertEqual(tui.resolve("aa:bb:cc:dd:ee:ff"), "10.1.2.3")
             self.assertEqual(tui.resolve("AA-BB-CC-DD-EE-FF"), "10.1.2.3")
 
+    def test_version(self):
+        self.assertRegex(tui.version(), r"^\d+\.\d+\.\d+( \([0-9a-f]{4,40}\))?$")
+        with mock.patch("subprocess.run", side_effect=OSError("no git")):
+            self.assertEqual(tui.version(), __import__("whisper").VERSION)
+        with self.assertRaises(SystemExit) as cm, mock.patch("sys.stdout") as out:
+            tui.parse_args(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+
     def test_default_name_is_hostname(self):
         import socket
         self.assertEqual(tui.parse_args([]).name, socket.gethostname())
@@ -97,6 +105,9 @@ class Resolve(unittest.TestCase):
 
 
 class Chat(Case):
+    async def test_version_is_shown_in_the_sidebar(self):
+        self.assertIn(f"LAN-Whisper v{tui.version()}", str(self.app.query_one("#ver", tui.Label).render()))
+
     async def test_add_chat_dialog_and_persistence(self):
         await self.pilot.press("ctrl+n"); await self.pilot.pause(0.2)
         self.assertEqual(type(self.app.screen).__name__, "AddChat")
