@@ -237,14 +237,18 @@ class GroupSync(Case):
 
     async def test_knock_backs_off_and_includes_known_hosts(self):
         await self.group_of_three()
+        await self.pilot.pause(1.0)                                           # let the invite/sync traffic of the setup die down
         calls = []
         orig = fake_pipe_send
         with mock.patch.object(tui.Net, "_pipe_send", lambda s, h, d: (calls.append(h), orig(s, h, d))[1]):
             self.app.pending.clear(); self.app.pending["nowhere"] = "nowhere"
             self.app.knock_once(); await self.pilot.pause(0.4)
+            self.assertEqual(calls, ["nowhere"])                              # members we just heard from are not greeted
+            for p in self.app.net.peers.values():
+                p["ts"] = 0                                                   # ... until they have been quiet for a while
             self.app.knock_once(); await self.pilot.pause(0.4)
-            self.assertEqual(calls.count("nowhere"), 1)                       # second pass: still backing off
-            self.assertIn("host-b.corp.local", calls)                         # group member host is greeted too
+            self.assertEqual(calls.count("nowhere"), 1)                       # still backing off
+            self.assertIn("host-b.corp.local", calls)                         # group member hosts are greeted
             self.assertIn("host-c", calls)
 
 

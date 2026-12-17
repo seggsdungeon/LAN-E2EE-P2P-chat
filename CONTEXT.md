@@ -54,8 +54,7 @@ per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Tele
   prüfen die Signatur, Änderungen nur vom Ersteller mit höherem `v`. Gespeichert in `groups.json`.
 - Verlorene Einladung: der Ersteller reicht sie nach, wenn ein Mitglied (wieder) auftaucht; kennt ein
   Mitglied eine Gruppe nicht, schickt es `need` und jedes Mitglied reicht die signierte Beschreibung nach.
-- TUI: `Ctrl+G` / "+ New group", Mitglieder nur aus aktuell bekannten Peers. Nicht erreichbare
-  Mitglieder werden als "Not delivered to" gemeldet.
+- TUI: `Ctrl+G` / "+ New group", Mitglieder nur aus aktuell bekannten Peers.
 - Textnachrichten sind vom Autor Ed25519-signiert (signierte Bytes: JSON mit gid, Autor-ID, seq, ts, name,
   text). Die Originalbytes werden gespeichert und unverändert weitergereicht, damit jedes Mitglied prüfen
   kann, wer geschrieben hat, auch wenn ein anderes Mitglied weiterleitet. Folge: keine Abstreitbarkeit.
@@ -79,10 +78,13 @@ per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Tele
 - TUI: Gruppenverlauf ist eine Liste, sortiert nach (Zeitstempel, Autor, seq). Nachträglich synchronisierte
   Nachrichten werden an der richtigen Stelle eingefügt, der offene Chat wird neu gezeichnet; jede Nachricht
   erscheint nur einmal, auch wenn sie live und per Sync ankommt. Der Verlauf wird beim Start aus dem Log geladen.
-  Ein Sync-Batch erzeugt EINE Meldung "N ältere Nachricht(en) synchronisiert in <Gruppe>", ein Klingelzeichen
+  Ein Sync-Batch erzeugt EINE Meldung "N older message(s) synced in <Gruppe>", ein Klingelzeichen
   und erhöht den Zähler. Eigene Gruppennachrichten erscheinen sofort.
-- Nicht erreichbare Mitglieder: "Not reachable now: ... they will get it when they are back online". "Not
-  delivered" beim Senden meldet nur Verbindungsfehler, keine Zustellbestätigung.
+- Nicht erreichbare Mitglieder: "Not reachable now: ... they will get it when they are back online". Das meldet
+  nur Verbindungsfehler, keine Zustellbestätigung.
+- Hintergrund-Sync (alle 30 s, eigener Thread, nie in der Sendeschlange) und `sync_all` überspringen Peers, an die
+  ein Senden fehlschlug, bis ein neues Hello sie zurückholt (sonst blockiert jeder schlafende Rechner ~20 s).
+  `knock` grüßt Gruppenmitglieder, von denen man in den letzten 30 s gehört hat, nicht erneut.
 - Grenzen: Alle müssen aktualisieren (alte Clients verwerfen neue Gruppennachrichten still; neue Clients
   ignorieren deren Gruppentexte). Mitglieder können Nachrichten zurückhalten, aber nicht fälschen. Zeitstempel
   sind vom Autor behauptet; hat ein Mitglied eine falsche Uhr, steht es an der falschen Stelle im Verlauf

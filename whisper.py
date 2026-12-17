@@ -762,7 +762,10 @@ class Whisper:
                 pass
 
     def sync_peer(self, pid):
-        """Zusammenfassung an einen Peer fuer jede gemeinsame Gruppe."""
+        """Zusammenfassung an einen Peer fuer jede gemeinsame Gruppe. Peers, an die ein Senden fehlschlug, werden
+        im Hintergrund nicht versucht (jeder Versuch haengt ~20 s im SMB-Timeout); ihr naechstes Hello holt sie zurueck."""
+        if self.peers.get(pid, {}).get("down"):
+            return
         for gid, g in list(self.groups.items()):
             if pid in g["members"] and self.me in g["members"]:
                 try:

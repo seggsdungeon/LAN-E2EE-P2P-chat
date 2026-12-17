@@ -205,6 +205,7 @@ class ChatApp(App):
         self.gentries = {}                                   # Gruppen-Chat-Key -> sortierte (ts, autor, seq, zeile)
         self.gseen = {}                                      # Gruppen-Chat-Key -> {(autor, seq)}, gegen Doppelte
         self.local_n = 0                                     # Zaehler fuer lokale Zeilen (Fotos), sortiert nach Zeit
+        self.syncing = False
         self.backoff = {}                                    # Host -> (naechster Versuch, Pause) beim Gruessen
         self.knocking = set()                                # Hosts, die gerade gegrueesst werden
 
@@ -249,8 +250,18 @@ class ChatApp(App):
                 self.call_from_thread(self.notify, str(e), severity="error", markup=False)
 
     def sync_groups(self):
-        """Periodisch Gruppen-Zusammenfassungen verschicken (im Outbox-Thread, da es dauern kann)."""
-        self.outbox.put(self.net.sync_all)
+        """Periodisch Gruppen-Zusammenfassungen verschicken, in eigenem Thread: der Abgleich darf nie vor einer
+        getippten Nachricht in der Sendeschlange stehen. Hoechstens ein Lauf gleichzeitig."""
+        if self.syncing:
+            return
+        self.syncing = True
+
+        def run():
+            try:
+                self.net.sync_all()
+            finally:
+                self.syncing = False
+        threading.Thread(target=run, daemon=True).start()
 
     def knock(self):
         """Keep greeting manually added hosts and group members (also reconnects after they restart)."""
@@ -261,7 +272,9 @@ class ChatApp(App):
     def knock_once(self):
         """Jeden Host einmal grueessen, der gerade nicht in Pause ist. Kehrt sofort zurueck."""
         now = time.time()
-        for host in set(self.pending.values()) | self.net.known_hosts():
+        fresh = {p["addr"] for p in list(self.net.peers.values()) if now - p["ts"] < 30 and not p.get("down")}
+        # von Gruppenmitgliedern, von denen man gerade gehoert hat, braucht es keinen Gruss (weniger SMB-Verbindungen)
+        for host in set(self.pending.values()) | (self.net.known_hosts() - fresh):
             if host in self.knocking or self.backoff.get(host, (0, 0))[0] > now:
                 continue
             self.knocking.add(host)

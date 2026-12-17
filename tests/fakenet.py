@@ -58,6 +58,19 @@ def wait(cond, timeout=5.0):
     return False
 
 
+def settle(ws, quiet=0.3, timeout=5.0):
+    """Wait until nobody has put a packet on the wire for `quiet` seconds (background sync finished)."""
+    end, last, since = time.time() + timeout, -1, time.time()
+    while time.time() < end:
+        n = sum(len(w.sent) for w in ws)
+        if n != last:
+            last, since = n, time.time()
+        elif time.time() - since >= quiet:
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def connect(*ws):
     """Everybody greets everybody (like 'Add chat'), wait until all know each other."""
     for a in ws:

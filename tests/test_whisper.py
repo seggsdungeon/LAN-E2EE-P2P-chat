@@ -305,6 +305,26 @@ class Sync(unittest.TestCase):
         self.assertLess(max(len(p) for p in n1.sent + n2.sent), MAX_WIRE)
         self.assertGreater(len(gb_with_messages(n1)), 5)                 # needed several batches
 
+    def test_background_sync_never_retries_a_down_peer(self):
+        n1, n2 = self.n[0], self.n[1]
+        self.assertTrue(fakenet.settle(self.n))                           # setup sync traffic must be over, or it races the count
+        self.off(n2)
+        calls, orig = [], n1._pipe_send
+        def slow(host, data):
+            if host == n2.host:                                           # a sleeping machine: slow connect, then failure
+                calls.append(host); time.sleep(0.2); raise OSError("timeout")
+            return orig(host, data)
+        n1._pipe_send = slow
+        n1.send_group(self.gid, "x")                                      # first failure marks n2 down
+        self.assertEqual(calls.count(n2.host), 1)
+        with mock.patch.object(whisper, "DOWN_TTL", 0):                   # even after the send block has expired
+            for _ in range(3):
+                n1.sync_all()
+        self.assertEqual(calls.count(n2.host), 1)                         # never retried in the background
+        n1._pipe_send = orig
+        self.on(n2); n2.hello(n1.host, ask=True)                          # it greets again: back in business
+        self.assertTrue(wait(lambda: self.texts(n2) == ["x"]))
+
     def test_known_hosts_only_for_peers_sharing_a_group(self):
         n1 = self.n[0]
         eve = T("eve", "HOST-EVE"); connect(n1, eve)
