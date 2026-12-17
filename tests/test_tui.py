@@ -80,6 +80,13 @@ class Resolve(unittest.TestCase):
             self.assertEqual(tui.resolve("aa:bb:cc:dd:ee:ff"), "10.1.2.3")
             self.assertEqual(tui.resolve("AA-BB-CC-DD-EE-FF"), "10.1.2.3")
 
+    def test_default_name_is_hostname(self):
+        import socket
+        self.assertEqual(tui.parse_args([]).name, socket.gethostname())
+        self.assertEqual(tui.parse_args(["--no-bell"]).name, socket.gethostname())
+        a = tui.parse_args(["Bob", "--popups", "off"])
+        self.assertEqual((a.name, a.popups), ("Bob", "off"))
+
     def test_no_udp_left(self):
         src = (Path(tui.__file__).parent / "whisper.py").read_text() + Path(tui.__file__).read_text()
         for word in ("SOCK_DGRAM", "multicast", "MSG_PORT", "IP_ADD_MEMBERSHIP", "sendto"):

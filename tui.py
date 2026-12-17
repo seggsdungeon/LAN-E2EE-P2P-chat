@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """TUI for whisper.py. Needs: pip install textual pynacl"""
-import argparse, base64, json, os, queue, re, subprocess, sys, threading, time
+import argparse, base64, json, os, queue, re, socket, subprocess, sys, threading, time
 from pathlib import Path
 
 from textual.app import App, ComposeResult
@@ -463,12 +463,18 @@ class ChatApp(App):
         self.push_screen(Verify(f"Compare in person or by phone.\n\nYours:\n{mine}\n\nTheirs:\n{theirs}\n"), done)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("name")
+    ap.add_argument("name", nargs="?", help="Anzeigename (Standard: Hostname dieses Rechners)")
     ap.add_argument("--dir", default=str(Path.home() / ".lanwhisper"))
     ap.add_argument("--no-bell", action="store_true", help="kein Klingelzeichen bei neuen Nachrichten")
     ap.add_argument("--popups", choices=("off", "name", "text"), default="name",
                     help="Windows-Popups: off, name (nur Absender, Standard) oder text (mit Nachrichtentext)")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
+    a.name = a.name or socket.gethostname()
+    return a
+
+
+if __name__ == "__main__":
+    a = parse_args()
     ChatApp(a.name, Path(a.dir), bell=not a.no_bell, popups=a.popups).run()

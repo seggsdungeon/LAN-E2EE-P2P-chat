@@ -536,11 +536,11 @@ class Whisper:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("name")
+    ap.add_argument("name", nargs="?", help="Anzeigename (Standard: Hostname dieses Rechners)")
     ap.add_argument("--host", help="eigener Hostname/IP, unter dem die Peers dich erreichen (Standard: Hostname)")
     ap.add_argument("--dir", default=str(Path.home() / ".lanwhisper"))
     a = ap.parse_args()
-    w = Whisper(a.name, Path(a.dir), a.host)
+    w = Whisper(a.name or socket.gethostname(), Path(a.dir), a.host)
     threading.Thread(target=w.listen_pipe, daemon=True).start()
     w.command("/help")
     w.command("/fp")
