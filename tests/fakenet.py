@@ -15,10 +15,16 @@ REG = {}
 
 class T(Whisper):
     def __init__(self, name, host, folder=None):
-        super().__init__(name, Path(folder or tempfile.mkdtemp()), host)
+        self.folder = Path(folder or tempfile.mkdtemp())
+        super().__init__(name, self.folder, host)
         REG[host.lower()] = self
         self.log, self.errors, self.hold = [], [], None     # hold: list -> collect packets, do not deliver
         self.sent = []                                       # every raw packet this instance put on the wire
+        self.bodies = []                                     # every payload dict that was sent (before encryption)
+
+    def _send(self, pid, body):
+        super()._send(pid, body)
+        self.bodies.append(body)
 
     def _pipe_send(self, host, data):
         target = REG.get(host.lower())
@@ -35,7 +41,9 @@ class T(Whisper):
     def on_peer(self, pid): self.log.append(("peer", pid))
     def on_text(self, pid, text): self.log.append(("dm", self.peers[pid]["name"], text))
     def on_group(self, gid): self.log.append(("grp", self.groups[gid]["name"]))
-    def on_group_text(self, pid, gid, text): self.log.append(("g", self.groups[gid]["name"], self.peers[pid]["name"], text))
+    def on_group_message(self, gid, author, name, seq, ts, text, live):
+        self.log.append(("g" if live else "gs", self.groups[gid]["name"], name, text))
+    def on_group_synced(self, gid, n): self.log.append(("synced", self.groups[gid]["name"], n))
     def on_image(self, pid, name, path): self.log.append(("img", self.peers[pid]["name"], name, path))
     def on_group_image(self, pid, gid, name, path): self.log.append(("gimg", self.groups[gid]["name"], self.peers[pid]["name"], name, path))
     def on_error(self, text): self.errors.append(text)
@@ -56,4 +64,11 @@ def connect(*ws):
         for b in ws:
             if a is not b:
                 a.hello(b.host, ask=True)
-    assert wait(lambda: all(len(w.peers) == len(ws) - 1 for w in ws)), [len(w.peers) for w in ws]
+    assert wait(lambda: all(o.me in w.peers for w in ws for o in ws if o is not w)), [len(w.peers) for w in ws]
+
+
+def restart(w, **kw):
+    """Simulate quitting and starting the app again with the same data folder (same identity, new session)."""
+    w.close()
+    REG.pop(w.host.lower(), None)
+    return T(w.name, w.host, folder=w.folder)

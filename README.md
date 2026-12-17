@@ -51,6 +51,27 @@ python tui.py NAME [--dir DIR] [--no-bell] [--popups off|name|text]
 - `--popups`: Windows toast notifications. `name` (default) shows only the sender,
   `text` also shows the message text, `off` disables them
 
+## Groups and offline members
+
+Group texts are signed by their author, so any member can verify who wrote a message even when
+another member relays it. Every member keeps a log of up to 500 messages and 14 days per group
+(`glog.bin`), including its own messages. A member who was offline catches up from any online
+member through gossip sync, even if the original sender is gone. Sync needs at least one online
+member reachable by host. Direct (1:1) chats have no log and no retry: a message to an offline peer
+fails. Group messages have no delivery receipts. Everyone must update, because older clients drop
+the new group messages.
+
+## Data directory
+
+Default `~/.lanwhisper`, or the `--dir` value:
+
+- `identity.key`: your Ed25519 identity (keep private)
+- `verified.json`: fingerprints you verified
+- `contacts.json`: saved chats
+- `groups.json`: signed group descriptions
+- `glog.bin`: encrypted group message log (a casual-reading protection only; the key is derived from `identity.key` in the same folder)
+- `known.json`: name and host of peers that share a group with you, used to reconnect after a restart
+
 ## Files
 
 | File                    | Purpose                                                          |

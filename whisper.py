@@ -14,6 +14,7 @@ import argparse, atexit, base64, hashlib, json, os, re, shutil, socket, sys, tem
 from pathlib import Path
 
 from nacl.public import Box, PrivateKey, PublicKey
+from nacl.secret import SecretBox
 from nacl.signing import SigningKey, VerifyKey
 
 PIPE_NAME = r"\\.\pipe\lanwhisper"
@@ -30,6 +31,11 @@ TRANSFER_TTL, MAX_TRANSFERS = 120, 4                        # Bild-Uebertragung:
 EXTS = {"jpeg": (".jpg", ".jpeg"), "png": (".png",), "gif": (".gif",), "webp": (".webp",)}
 MIME = {"jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}
 HOST_RE = re.compile(r"[A-Za-z0-9._-]{1,255}")
+LOG_MAX = 500                                               # Gruppen-Log: max. Nachrichten pro Gruppe
+LOG_DAYS = 14                                               # Gruppen-Log: Aufbewahrung
+BATCH_BYTES, BATCH_MAX = 40_000, 100                        # eine gb-Antwort: Rohbytes / Anzahl
+SKEW = 86400                                                # Zeitstempel duerfen hoechstens so weit in der Zukunft liegen
+SYNC_COOLDOWN = 10                                          # Sekunden zwischen zwei Zusammenfassungen an denselben Peer
 b64 = lambda b: base64.b64encode(b).decode()
 unb64 = base64.b64decode
 
@@ -145,10 +151,208 @@ class Whisper:
         self.transfers = {}                                 # (pid, transfer_id) -> Teil-Uebertragung
         self.tlock = threading.Lock()
         self.imgcount = 0
+        self.folder = folder
+        self.log_max = LOG_MAX                              # Tests senken das
+        self.glog = {}                                      # gid -> {(author_hex, seq): rec}
+        self.lastseq = {}                                   # gid -> letzte eigene Sequenznummer
+        self.llock = threading.RLock()                      # schuetzt glog/lastseq (nie self.lock darunter nehmen)
+        self.gs_sent = {}                                   # (pid, gid) -> Zeitpunkt der letzten Zusammenfassung
+        self.gs_seen = {}                                   # (pid, gid) -> Hash der zuletzt gehoerten Liste
+        self.known = {}                                     # pid -> {"name", "host"} (Peers aus gemeinsamen Gruppen)
+        self._box = SecretBox(hashlib.sha256(b"lanwhisper-log-v1" + bytes(self.identity)).digest())
+        self._last_save, self._timer, self._closed = 0.0, None, False
         atexit.register(self.close)
+        self._load_log()
+        self._load_known()
 
     def close(self):
+        try:
+            self.flush_log()
+        except Exception:
+            pass
+        with self.llock:
+            self._closed, t = True, self._timer
+        if t:
+            t.cancel()
         shutil.rmtree(self.imgdir, ignore_errors=True)
+
+    # ---- Gruppen-Log: signiert, verschluesselt gespeichert --------------
+
+    def _parse_msg(self, item):
+        """Gespeicherte/empfangene Nachricht parsen und Signatur pruefen (ohne Gruppenmitgliedschaft). None bei Fehler."""
+        try:
+            if not (isinstance(item, dict) and isinstance(item.get("d"), str) and isinstance(item.get("sig"), str)):
+                return None
+            raw = unb64(item["d"])
+            body = json.loads(raw)
+            g, a, s, ts, name, text = (body[k] for k in ("gid", "a", "s", "ts", "name", "text"))
+            if not (isinstance(g, str) and isinstance(a, str) and re.fullmatch(r"[0-9a-f]{64}", a)):
+                return None
+            VerifyKey(bytes.fromhex(a)).verify(raw, unb64(item["sig"]))
+            isint = lambda x: isinstance(x, int) and not isinstance(x, bool)
+            isnum = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+            now = time.time()
+            if not (isint(s) and s >= 1 and isnum(ts) and now - LOG_DAYS * 86400 <= ts <= now + SKEW):
+                return None
+            if not (isinstance(name, str) and isinstance(text, str) and len(text) <= 2000 and len(name) <= 64):
+                return None
+            return {"d": item["d"], "sig": item["sig"], "g": g, "a": a, "s": s, "ts": ts,
+                    "name": clean(name, 64), "text": clean(text, 2000)}
+        except Exception:
+            return None
+
+    def _check_msg(self, item, gid=None):
+        """Wie _parse_msg, zusaetzlich: bekannte Gruppe (== gid, falls angegeben) und Autor ist Mitglied."""
+        rec = self._parse_msg(item)
+        if rec is None or rec["g"] not in self.groups or (gid is not None and rec["g"] != gid):
+            return None
+        if rec["a"] not in self.groups[rec["g"]]["members"]:
+            return None
+        return rec
+
+    def _make_msg(self, gid, text, ts=None):
+        """Eigene Nachricht signieren. Landet noch nicht im Log."""
+        with self.llock:
+            seq = max(self.lastseq.get(gid, 0) + 1, int(time.time() * 1000))
+            self.lastseq[gid] = seq
+        ts = time.time() if ts is None else ts
+        raw = json.dumps({"gid": gid, "a": self.me, "s": seq, "ts": ts, "name": self.name,
+                          "text": text[:2000]}).encode()
+        sig = self.identity.sign(raw).signature
+        return {"d": b64(raw), "sig": b64(sig), "g": gid, "a": self.me, "s": seq, "ts": ts,
+                "name": self.name, "text": clean(text[:2000], 2000)}
+
+    def _floor(self, gid):
+        """Aelteste Zeit, ab der ich Nachrichten halte (Log voll: aelteste gespeicherte, sonst LOG_DAYS)."""
+        recs = self.glog.get(gid, {})
+        if recs and len(recs) >= self.log_max:
+            return min(r["ts"] for r in recs.values())
+        return time.time() - LOG_DAYS * 86400
+
+    def _log_insert(self, gid, rec):
+        """Nachricht ins Log. True, wenn sie neu gespeichert wurde (und nicht gleich wieder verdraengt)."""
+        with self.llock:
+            recs = self.glog.setdefault(gid, {})
+            key = (rec["a"], rec["s"])
+            if key in recs or rec["ts"] < self._floor(gid):
+                return False
+            recs[key] = rec
+            if len(recs) > self.log_max:
+                for k in sorted(recs, key=lambda k: (recs[k]["ts"], k[0], k[1]))[:len(recs) - self.log_max]:
+                    del recs[k]
+            self._save_log()
+            return key in recs
+
+    def group_history(self, gid):
+        with self.llock:
+            recs = [dict(r) for r in self.glog.get(gid, {}).values()]
+        return sorted(recs, key=lambda r: (r["ts"], r["a"], r["s"]))
+
+    def _load_log(self):
+        """Verschluesseltes Log laden. Jeder Fehler (fehlend, kaputt, fremder Schluessel) -> leeres Log."""
+        try:
+            data = json.loads(self._box.decrypt((self.folder / "glog.bin").read_bytes()))
+            logs, last = data["log"], data["last"]
+            if not (isinstance(logs, dict) and isinstance(last, dict)):
+                return
+        except Exception:
+            return
+        with self.llock:
+            for gid, items in logs.items():
+                for item in items if isinstance(items, list) else []:
+                    rec = self._parse_msg(item)
+                    if rec and rec["g"] == gid:
+                        self.glog.setdefault(gid, {})[(rec["a"], rec["s"])] = rec
+                        if rec["a"] == self.me:
+                            self.lastseq[gid] = max(self.lastseq.get(gid, 0), rec["s"])
+            for gid, s in last.items():
+                if isinstance(s, int) and not isinstance(s, bool):
+                    self.lastseq[gid] = max(self.lastseq.get(gid, 0), s)
+
+    def _write_log(self):
+        with self.llock:
+            data = {"log": {gid: [{"d": r["d"], "sig": r["sig"]} for r in recs.values()]
+                            for gid, recs in self.glog.items()},
+                    "last": dict(self.lastseq)}
+            self._last_save = time.time()
+            blob = self._box.encrypt(json.dumps(data).encode())
+        try:
+            fd, tmp = tempfile.mkstemp(dir=self.folder, prefix="glog-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(blob)
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, self.folder / "glog.bin")
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except OSError as e:
+            self.on_error(f"Gruppen-Log konnte nicht gespeichert werden: {e}")
+
+    def _save_log(self):
+        """Gedrosselt schreiben (hoechstens einmal pro Sekunde); sonst genau ein Timer. Unter llock aufrufen."""
+        if self._closed:
+            return
+        wait = self._last_save + 1.0 - time.time()
+        if wait <= 0:
+            self._write_log()
+        elif self._timer is None:
+            self._timer = threading.Timer(wait, self._timer_fire)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _timer_fire(self):
+        with self.llock:
+            self._timer = None
+            closed = self._closed
+        if not closed:
+            self._write_log()
+
+    def flush_log(self):
+        self._write_log()
+
+    def _load_known(self):
+        """known.json laden; ungueltige Eintraege verwerfen."""
+        try:
+            data = json.loads((self.folder / "known.json").read_text())
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        for pid, e in data.items():
+            if (isinstance(pid, str) and re.fullmatch(r"[0-9a-f]{64}", pid) and isinstance(e, dict)
+                    and isinstance(e.get("name"), str) and isinstance(e.get("host"), str)
+                    and HOST_RE.fullmatch(e["host"])):
+                self.known[pid] = {"name": e["name"], "host": e["host"]}
+
+    def known_hosts(self):
+        with self.llock:
+            return {e["host"] for e in self.known.values()}
+
+    def _remember(self, pid):
+        """Peer merken, wenn er mit mir eine Gruppe teilt (fuer spaeteres Wiederfinden per Host)."""
+        p = self.peers.get(pid)
+        if not p or not any(pid in g["members"] for g in list(self.groups.values())):
+            return
+        entry = {"name": p["name"], "host": p["addr"]}
+        with self.llock:
+            if self.known.get(pid) == entry:
+                return
+            self.known[pid] = entry
+            try:
+                (self.folder / "known.json").write_text(json.dumps(self.known))
+            except OSError as e:
+                self.on_error(f"known.json konnte nicht gespeichert werden: {e}")
+
+    def _remember_members(self, gid):
+        for pid in list(self.groups[gid]["members"]):
+            self._remember(pid)
 
     # ---- Transport: auf Draht bringen / entgegennehmen -------------------
 
@@ -230,6 +434,7 @@ class Whisper:
             if old and info["t"] < old["t"]:
                 return                                      # alte Ankuendigung (Replay)
             new = not old or info["t"] > old["t"]
+            reappeared = new or bool(old and old.get("down"))   # wieder erreichbar -> Gruppen-Sync anstossen
             self.peers[pid] = {
                 "name": clean(info["name"], 32), "t": info["t"], "addr": host,
                 "box": Box(self.session, PublicKey(unb64(info["eph"]))),
@@ -241,6 +446,12 @@ class Whisper:
             self.hello(host)                                # direkt antworten
         if new:
             self.reinvite(pid)                              # Gruppen nachreichen (Einladung evtl. verloren)
+        self._remember(pid)
+        if reappeared:
+            try:
+                self.sync_peer(pid)                         # was er verpasst hat / was ich verpasst habe
+            except OSError:
+                pass
 
     def on_peer(self, pid):
         print(f"* {self.label(pid)} ist online")
@@ -251,8 +462,11 @@ class Whisper:
     def on_group(self, gid):
         print(f"* Gruppe {self.groups[gid]['name']}")
 
-    def on_group_text(self, pid, gid, text):
-        print(f"[{self.groups[gid]['name']}] {self.peers[pid]['name']}: {text}")
+    def on_group_message(self, gid, author, name, seq, ts, text, live):
+        print(f"[{self.groups[gid]['name']}] {name}: {text}" + ("" if live else "  (synced)"))
+
+    def on_group_synced(self, gid, n):
+        print(f"* {self.groups[gid]['name']}: {n} message(s) synced")
 
     def on_image(self, pid, name, path):
         print(f"[{self.label(pid)}] Bild {name} -> {path}")
@@ -284,16 +498,21 @@ class Whisper:
             gid = self._accept_group(data["grp"]["d"], data["grp"]["sig"])
             if gid:
                 self.on_group(gid)
+                self.sync_peer(pid)                         # Gruppe ist neu: sofort nachsehen, was er hat
         elif "need" in data:                                # jemand kennt die Gruppe noch nicht
             g = self.groups.get(data["need"])
             if g and pid in g["members"]:
                 self._send(pid, {"grp": {"d": g["blob"], "sig": g["sig"]}})
+        elif "gm" in data:                                  # Live-Nachricht einer Gruppe
+            self._on_live(pid, data["gm"])
+        elif "gs" in data:                                  # Zusammenfassung: was hast du?
+            if isinstance(data["gs"], dict):
+                self._on_summary(pid, data["gs"])
+        elif "gb" in data:                                  # Nachrichten zum Nachholen
+            if isinstance(data["gb"], dict):
+                self._on_batch(pid, data["gb"])
         elif "g" in data:
-            g = self.groups.get(data["g"])
-            if g is None:
-                self._send(pid, {"need": data["g"]})        # Einladung kam nicht an: anfordern
-            elif pid in g["members"]:
-                self.on_group_text(pid, data["g"], clean(data["text"], 2000))
+            pass                                            # altes Gruppenformat: ignorieren
         else:
             self.on_text(pid, clean(data["text"], 2000))
 
@@ -436,6 +655,7 @@ class Whisper:
         self.groups[gid] = {"name": clean(d["name"], 32) or "group", "owner": owner,
                             "members": sorted(set(members)), "v": d["v"], "blob": blob, "sig": sig}
         self.groupfile.write_text(json.dumps(self.groups))
+        self._remember_members(gid)
         return gid
 
     def new_group(self, name, members):
@@ -447,7 +667,115 @@ class Whisper:
         raw = json.dumps({"id": gid, "name": clean(name, 32), "owner": self.me, "members": members, "v": 1}).encode()
         sig = self.identity.sign(raw).signature
         self._accept_group(b64(raw), b64(sig))
+        self._remember_members(gid)
         return gid
+
+    # ---- Gruppen-Sync: Live-Nachrichten, Zusammenfassung, Nachholen --------
+
+    def _on_live(self, pid, item):
+        """Live-Nachricht: nur vom Autor selbst akzeptiert (wie bisher beim Direktweg)."""
+        rec = self._parse_msg(item)
+        if rec is None:
+            return
+        gid = rec["g"]
+        if gid not in self.groups:
+            self._send(pid, {"need": gid})                  # Gruppe unbekannt: Einladung nachfordern
+            return
+        rec = self._check_msg(item, gid)
+        if rec is None or rec["a"] != pid or pid not in self.groups[gid]["members"]:
+            return
+        if self._log_insert(gid, rec):
+            self.on_group_message(gid, rec["a"], rec["name"], rec["s"], rec["ts"], rec["text"], True)
+
+    def _send_summary(self, pid, gid):
+        with self.llock:
+            have = {}
+            for a, s in self.glog.get(gid, {}):
+                have.setdefault(a, []).append(s)
+            floor = self._floor(gid)
+        self.gs_sent[(pid, gid)] = time.time()
+        self._send(pid, {"gs": {"gid": gid, "have": have, "floor": floor}})
+
+    def _on_summary(self, pid, gs):
+        """Peer schickt seine Liste. Ich schicke ihm, was er nicht hat (neueste zuerst, in Batches)."""
+        gid, have, floor = gs.get("gid"), gs.get("have"), gs.get("floor")
+        if not (isinstance(gid, str) and gid in self.groups and pid in self.groups[gid]["members"]
+                and self.me in self.groups[gid]["members"]):
+            return
+        isint = lambda x: isinstance(x, int) and not isinstance(x, bool)
+        if not (isinstance(have, dict) and isinstance(floor, (int, float)) and not isinstance(floor, bool)):
+            return
+        seen, total = {}, 0
+        for a, seqs in have.items():
+            if not (isinstance(a, str) and re.fullmatch(r"[0-9a-f]{64}", a) and isinstance(seqs, list)
+                    and all(isint(s) for s in seqs)):
+                return
+            total += len(seqs)
+            if total > 5000:
+                return
+            seen[a] = set(seqs)
+        # Hat sich seine Liste seit der letzten Zusammenfassung geaendert? Dann antworte ich (sonst bliebe
+        # eine Nachholrunde nach dem Auftauchen aus, weil der Cooldown durch das Gruppen-Handshake belegt ist).
+        digest = hashlib.sha256(json.dumps({a: sorted(v) for a, v in seen.items()}, sort_keys=True).encode()).hexdigest()
+        changed = self.gs_seen.get((pid, gid)) != digest
+        self.gs_seen[(pid, gid)] = digest
+        with self.llock:
+            recs = [r for r in self.glog.get(gid, {}).values()
+                    if r["ts"] >= floor and r["s"] not in seen.get(r["a"], ())]
+        recs.sort(key=lambda r: (r["ts"], r["a"], r["s"]), reverse=True)
+        out, size = [], 0
+        for r in recs:
+            cost = len(unb64(r["d"])) + 64
+            if size + cost > BATCH_BYTES or len(out) >= BATCH_MAX:
+                break
+            out.append(r)
+            size += cost
+        if out:
+            self._send(pid, {"gb": {"gid": gid, "msgs": [{"d": r["d"], "sig": r["sig"]} for r in out],
+                                    "more": len(recs) > len(out)}})
+        if changed or time.time() - self.gs_sent.get((pid, gid), 0) > SYNC_COOLDOWN:   # Gegenseitigkeit, aber ohne Schleife
+            try:
+                self._send_summary(pid, gid)
+            except OSError:
+                pass
+
+    def _on_batch(self, pid, gb):
+        """Nachgeholte Nachrichten pruefen und einsortieren. Relais sind erlaubt (Autor != Absender)."""
+        gid, msgs, more = gb.get("gid"), gb.get("msgs"), gb.get("more")
+        if not (isinstance(gid, str) and gid in self.groups and pid in self.groups[gid]["members"]
+                and isinstance(msgs, list) and len(msgs) <= 2 * BATCH_MAX and all(isinstance(m, dict) for m in msgs)):
+            return
+        new = []
+        for item in msgs:
+            rec = self._check_msg(item, gid)
+            if rec and self._log_insert(gid, rec):
+                new.append(rec)
+        if not new:
+            return
+        for r in sorted(new, key=lambda r: (r["ts"], r["a"], r["s"])):
+            self.on_group_message(gid, r["a"], r["name"], r["s"], r["ts"], r["text"], False)
+        self.on_group_synced(gid, len(new))
+        if more is True:
+            try:
+                self._send_summary(pid, gid)                # weitere Runde anfordern
+            except OSError:
+                pass
+
+    def sync_peer(self, pid):
+        """Zusammenfassung an einen Peer fuer jede gemeinsame Gruppe."""
+        for gid, g in list(self.groups.items()):
+            if pid in g["members"] and self.me in g["members"]:
+                try:
+                    self._send_summary(pid, gid)
+                except (OSError, KeyError):
+                    pass
+
+    def sync_all(self):
+        for pid in list(self.peers):
+            try:
+                self.sync_peer(pid)
+            except Exception:
+                pass
 
     def invite_group(self, gid):
         """Beschreibung an alle bekannten Mitglieder schicken (kann bei Pipes dauern, im Thread aufrufen)."""
@@ -483,8 +811,12 @@ class Whisper:
         return missed
 
     def send_group(self, gid, text):
-        """Fan-out an alle Mitglieder. Gibt die IDs zurueck, die nicht erreicht wurden."""
-        return self._fanout(gid, lambda pid: self._send(pid, {"g": gid, "text": text[:2000]}))
+        """Signieren, ins Log, lokal anzeigen, dann Fan-out. Gibt die IDs zurueck, die nicht erreicht wurden."""
+        self.groups[gid]                                    # KeyError bei unbekannter Gruppe
+        rec = self._make_msg(gid, text)
+        self._log_insert(gid, rec)                          # auch wenn niemand erreichbar ist: Absender-Queue
+        self.on_group_message(gid, self.me, rec["name"], rec["s"], rec["ts"], rec["text"], True)
+        return self._fanout(gid, lambda pid: self._send(pid, {"gm": {"d": rec["d"], "sig": rec["sig"]}}))
 
     def send_group_image(self, gid, path):
         """Bild an alle Mitglieder. Gibt die IDs zurueck, die nicht erreicht wurden."""

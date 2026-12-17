@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """TUI for whisper.py. Needs: pip install textual pynacl"""
-import argparse, base64, json, os, queue, re, socket, subprocess, sys, threading, time
+import argparse, base64, bisect, json, os, queue, re, socket, subprocess, sys, threading, time
 from pathlib import Path
 
 from textual.app import App, ComposeResult
@@ -102,8 +102,11 @@ class Net(Whisper):
     def on_group(self, gid):
         self.app.call_from_thread(self.app.group_added, gid)
 
-    def on_group_text(self, pid, gid, text):
-        self.app.call_from_thread(self.app.incoming, "g:" + gid, self.peers[pid]["name"], text)
+    def on_group_message(self, gid, author, name, seq, ts, text, live):
+        self.app.call_from_thread(self.app.group_message, gid, author, name, seq, ts, text, live)
+
+    def on_group_synced(self, gid, n):
+        self.app.call_from_thread(self.app.group_synced, gid, n)
 
     def on_image(self, pid, name, path):
         self.app.call_from_thread(self.app.image_received, pid, self.peers[pid]["name"], name, path)
@@ -199,6 +202,11 @@ class ChatApp(App):
         self.history, self.pending, self.current = {}, {}, None   # pending: Eingabe -> Host
         self.images = {}                                     # Chat-Key -> Pfade empfangener Bilder
         self.outbox = queue.Queue()                          # Sendungen, nacheinander im Hintergrund
+        self.gentries = {}                                   # Gruppen-Chat-Key -> sortierte (ts, autor, seq, zeile)
+        self.gseen = {}                                      # Gruppen-Chat-Key -> {(autor, seq)}, gegen Doppelte
+        self.local_n = 0                                     # Zaehler fuer lokale Zeilen (Fotos), sortiert nach Zeit
+        self.backoff = {}                                    # Host -> (naechster Versuch, Pause) beim Gruessen
+        self.knocking = set()                                # Hosts, die gerade gegrueesst werden
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -221,9 +229,11 @@ class ChatApp(App):
             if value not in seen:
                 seen.add(value)
                 self.connect(value)
+        self.load_group_history()                            # gespeicherte Gruppen-Nachrichten, still
         self.refresh_list()                                  # gespeicherte Gruppen sofort anzeigen
         for target in (self.net.listen_pipe, self.knock, self.outbox_worker):
             threading.Thread(target=target, daemon=True).start()
+        self.set_interval(30, self.sync_groups)              # Gruppen regelmaessig mit allen Online-Peers abgleichen
 
     def on_unmount(self):
         if hasattr(self, "net"):
@@ -238,15 +248,35 @@ class ChatApp(App):
             except Exception as e:
                 self.call_from_thread(self.notify, str(e), severity="error", markup=False)
 
+    def sync_groups(self):
+        """Periodisch Gruppen-Zusammenfassungen verschicken (im Outbox-Thread, da es dauern kann)."""
+        self.outbox.put(self.net.sync_all)
+
     def knock(self):
-        """Keep greeting manually added hosts (also reconnects after they restart)."""
+        """Keep greeting manually added hosts and group members (also reconnects after they restart)."""
         while True:
-            for host in list(self.pending.values()):
-                try:
-                    self.net.hello(host, ask=True)
-                except OSError:
-                    pass
+            self.knock_once()
             time.sleep(5)
+
+    def knock_once(self):
+        """Jeden Host einmal grueessen, der gerade nicht in Pause ist. Kehrt sofort zurueck."""
+        now = time.time()
+        for host in set(self.pending.values()) | self.net.known_hosts():
+            if host in self.knocking or self.backoff.get(host, (0, 0))[0] > now:
+                continue
+            self.knocking.add(host)
+            threading.Thread(target=self._knock_host, args=(host,), daemon=True).start()
+
+    def _knock_host(self, host):
+        """Ein Host: Erfolg setzt die Pause zurueck, Fehler verdoppelt sie (max. 5 Minuten)."""
+        try:
+            self.net.hello(host, ask=True)
+            self.backoff.pop(host, None)
+        except OSError:
+            delay = min(self.backoff.get(host, (0, 5))[1] * 2, 300)
+            self.backoff[host] = (time.time() + delay, delay)
+        finally:
+            self.knocking.discard(host)
 
     def connect(self, value):
         """Resolve in a background thread so a slow lookup does not freeze the UI."""
@@ -273,6 +303,8 @@ class ChatApp(App):
         online = {short(p["addr"]) for p in list(self.net.peers.values())}
         rows = [(pid, self.net.label(pid)) for pid in list(self.net.peers)]
         rows += [("g:" + gid, f"# {g['name']} ({len(g['members'])})") for gid, g in list(self.net.groups.items())]
+        for gid in list(self.net.groups):
+            self.history.setdefault("g:" + gid, [])          # jede Gruppe hat einen (ggf. leeren) Verlauf
         rows += [(None, f"{v} (waiting)") for v, h in self.pending.items() if short(h) not in online]
         view = self.query_one("#chats", ListView)
         view.clear()
@@ -301,6 +333,10 @@ class ChatApp(App):
     def incoming(self, key, name, text):
         """Eingehende Nachricht: anzeigen, und wenn man sie nicht gerade liest, als ungelesen markieren."""
         self.add_line(key, f"{name}: {text}")
+        self.notify_incoming(key, name, text)
+
+    def notify_incoming(self, key, name, text):
+        """Ungelesen-Zaehler, Ton und Popup, wenn der Chat nicht gerade gelesen wird."""
         if key != self.current or not self.app_focus:
             self.unread[key] = self.unread.get(key, 0) + 1
             self.refresh_badges()
@@ -340,12 +376,73 @@ class ChatApp(App):
         self.notify(f"Added to group {self.net.groups[gid]['name']}", markup=False)
 
     def add_line(self, key, line):
-        self.history.setdefault(key, []).append(line)
-        if key == self.current:
-            self.query_one(RichLog).write(line)
+        if key.startswith("g:"):                              # Gruppen: lokale Zeile, nach Zeit sortiert
+            self.local_n += 1
+            self._group_entry(key, time.time(), "", self.local_n, line)
         else:
-            where = f"[{self.net.groups[key[2:]]['name']}] " if key.startswith("g:") else ""
-            self.notify(where + line[:80], markup=False)
+            self.history.setdefault(key, []).append(line)
+            if key == self.current:
+                self.query_one(RichLog).write(line)
+        if key != self.current:
+            self.toast(key, line)
+
+    def toast(self, key, line):
+        where = f"[{self.net.groups[key[2:]]['name']}] " if key.startswith("g:") else ""
+        self.notify(where + line[:80], markup=False)
+
+    def _group_entry(self, key, ts, author, seq, line):
+        """Gruppenzeile an der richtigen Stelle einsortieren; offene Anzeige nachziehen."""
+        entries = self.gentries.setdefault(key, [])
+        item = (ts, author, seq, line)
+        i = bisect.bisect(entries, item)
+        entries.insert(i, item)
+        self.history[key] = [e[3] for e in entries]
+        if key == self.current:
+            log = self.query_one(RichLog)
+            if i == len(entries) - 1:
+                log.write(line)
+            else:                                            # RichLog kann nur anhaengen: neu schreiben
+                log.clear()
+                for old in self.history[key]:
+                    log.write(old)
+
+    @staticmethod
+    def _gline(author, me, name, text):
+        return f"me: {text}" if author == me else f"{name}: {text}"
+
+    def load_group_history(self):
+        """Gespeicherte Gruppen-Nachrichten beim Start einlesen, ohne Benachrichtigungen."""
+        for gid in list(self.net.groups):
+            key = "g:" + gid
+            seen = self.gseen.setdefault(key, set())
+            for r in self.net.group_history(gid):
+                seen.add((r["a"], r["s"]))
+                self._group_entry(key, r["ts"], r["a"], r["s"], self._gline(r["a"], self.net.me, r["name"], r["text"]))
+
+    def group_message(self, gid, author, name, seq, ts, text, live):
+        """Gruppen-Nachricht (live, eigene oder nachgeholt). Jede (Autor, Nummer) nur einmal anzeigen."""
+        key = "g:" + gid
+        seen = self.gseen.setdefault(key, set())
+        if (author, seq) in seen:
+            return
+        seen.add((author, seq))
+        line = self._gline(author, self.net.me, name, text)
+        self._group_entry(key, ts, author, seq, line)
+        if author == self.net.me:
+            return
+        if live:
+            if key != self.current:
+                self.toast(key, line)
+            self.notify_incoming(key, name, text)
+        elif key != self.current or not self.app_focus:      # nachgeholt: nur zaehlen, kein Ton, kein Popup
+            self.unread[key] = self.unread.get(key, 0) + 1
+            self.refresh_badges()
+
+    def group_synced(self, gid, n):
+        key = "g:" + gid
+        self.notify(f"{n} older message(s) synced in {self.net.groups[gid]['name']}", markup=False)
+        if self.bell_on and (key != self.current or not self.app_focus):
+            self.bell()
 
     def title_of(self, key):
         if key.startswith("g:"):
@@ -397,11 +494,17 @@ class ChatApp(App):
                     self.net.send_image(key, path)
                     self.call_from_thread(self.add_line, key, line)
         else:
-            line = f"me: {text}"
-            if key.startswith("g:"):
+            if key.startswith("g:"):                       # die eigene Zeile kommt ueber group_message
                 def job():
-                    self.delivered(key, line, self.net.send_group(key[2:], text))
+                    missed = self.net.send_group(key[2:], text)
+                    if missed:
+                        names = [self.net.peers[p]["name"] if p in self.net.peers else f"#{p[:4]}" for p in missed]
+                        self.call_from_thread(self.notify, "Not reachable now: " + ", ".join(names)
+                                              + " - they will get it when they are back online",
+                                              severity="warning", markup=False)
             else:
+                line = f"me: {text}"
+
                 def job():
                     self.net.send(key, text)
                     self.call_from_thread(self.add_line, key, line)

@@ -1,9 +1,11 @@
-import json, os, re, tempfile, unittest
+import base64, json, os, re, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 
 import fakenet
-from fakenet import T, wait, connect
-from whisper import MAX_IMAGE, b64
+from fakenet import T, wait, connect, restart
+import whisper
+from whisper import MAX_IMAGE, MAX_WIRE, b64
 
 PNG = b"\x89PNG\r\n\x1a\n" + os.urandom(200_000)            # ~7 chunks
 JPG = b"\xff\xd8\xff\xe0" + os.urandom(5000)
@@ -118,6 +120,200 @@ class Offline(Base):
         self.assertTrue(wait(lambda: "down" not in self.a.peers[self.b.me]))
         self.assertEqual(self.a.send_group(gid, "3"), [])
         self.assertTrue(wait(lambda: ("g", "x", "alice", "3") in self.b.log))
+
+
+def gb_with_messages(w, start=0):
+    return [b for b in w.bodies[start:] if "gb" in b and b["gb"]["msgs"]]
+
+
+class Sync(unittest.TestCase):
+    """Signed group log + gossip sync: members serve each other what a returning member missed."""
+
+    def setUp(self):
+        fakenet.REG.clear()
+        self.n = [T(f"n{i}", f"HOST-{i}") for i in range(1, 6)]
+        connect(*self.n)
+        self.gid = self.n[0].new_group("team", [w.me for w in self.n[1:]])
+        self.n[0].invite_group(self.gid)
+        self.assertTrue(wait(lambda: all(self.gid in w.groups for w in self.n)))
+
+    def tearDown(self):
+        for w in self.n:
+            w.close()
+
+    def off(self, *ws):
+        for w in ws:
+            fakenet.REG.pop(w.host.lower(), None)
+
+    def on(self, *ws):
+        for w in ws:
+            fakenet.REG[w.host.lower()] = w
+
+    def texts(self, w):
+        return [r["text"] for r in w.group_history(self.gid)]
+
+    def test_user_scenario_pull_from_other_members(self):
+        n1, n2, n3, n4, n5 = self.n
+        self.off(n2)
+        self.assertEqual(n1.send_group(self.gid, "m1"), [n2.me])        # n2 unreachable
+        self.assertTrue(wait(lambda: all(("g", "team", "n1", "m1") in w.log for w in (n3, n4, n5))))
+        self.off(n1)                                                    # the sender leaves
+        n2 = restart(n2); self.n[1] = n2                                # n2 comes back later (new process)
+        self.assertEqual(self.texts(n2), [])
+        n2.hello(n3.host, ask=True)                                     # like the knock after a restart
+        self.assertTrue(wait(lambda: ("gs", "team", "n1", "m1") in n2.log))
+        rec = n2.group_history(self.gid)[0]
+        self.assertEqual((rec["a"], rec["name"], rec["text"]), (n1.me, "n1", "m1"))
+        self.assertTrue(wait(lambda: ("synced", "team", 1) in n2.log))
+
+    def test_unreachable_member_that_was_not_restarted_catches_up_too(self):
+        n1, n2, n3, *_ = self.n
+        self.off(n2)
+        n1.send_group(self.gid, "a"); n3.send_group(self.gid, "b"); n1.send_group(self.gid, "c")
+        self.assertTrue(wait(lambda: len(n3.group_history(self.gid)) == 3))
+        self.on(n2); n2.hello(n3.host, ask=True)                        # same process, just reachable again
+        self.assertTrue(wait(lambda: self.texts(n2) == ["a", "b", "c"]))   # ordered by timestamp
+
+    def test_sender_side_queue_when_nobody_is_online(self):
+        n1, n2, n3, n4, n5 = self.n
+        self.off(n2, n3, n4, n5)
+        self.assertEqual(sorted(n1.send_group(self.gid, "alone")), sorted(w.me for w in (n2, n3, n4, n5)))
+        self.assertEqual(self.texts(n1), ["alone"])                     # logged although nobody was reachable
+        self.on(n3); n3.hello(n1.host, ask=True)
+        self.assertTrue(wait(lambda: self.texts(n3) == ["alone"]))
+
+    def test_direct_and_synced_copy_is_stored_and_shown_once(self):
+        n1, n2, n3, *_ = self.n
+        n1.send_group(self.gid, "once")
+        self.assertTrue(wait(lambda: self.texts(n2) == ["once"] and self.texts(n3) == ["once"]))
+        n2.sync_all(); n3.sync_all()
+        time.sleep(0.5)
+        self.assertEqual(self.texts(n2), ["once"])
+        self.assertEqual([e for e in n2.log if e[0] in ("g", "gs") and e[3] == "once"], [("g", "team", "n1", "once")])
+
+    def test_forgeries_are_rejected(self):
+        n1, n2, n3, *_ = self.n
+        n1.send_group(self.gid, "real")
+        self.assertTrue(wait(lambda: self.texts(n2) == ["real"] and self.texts(n3) == ["real"]))
+        good = list(n3.glog[self.gid].values())[0]
+        def deliver(recs, gid=None):
+            n2._on_batch(n3.me, {"gid": gid or self.gid, "msgs": [{"d": r["d"], "sig": r["sig"]} for r in recs], "more": False})
+        # 1) a relay changes the text but keeps the signature
+        body = json.loads(base64.b64decode(good["d"])); body["text"] = "tampered"
+        deliver([{"d": b64(json.dumps(body).encode()), "sig": good["sig"]}])
+        # 2) a relay invents a message "from n1" and signs it with its own key
+        fake = n3._make_msg(self.gid, "invented")
+        b = json.loads(base64.b64decode(fake["d"])); b["a"] = n1.me
+        raw = json.dumps(b).encode()
+        deliver([{"d": b64(raw), "sig": b64(n3.identity.sign(raw).signature)}])
+        # 3) a non-member signs a message properly
+        eve = T("eve", "HOST-EVE")
+        deliver([eve._make_msg(self.gid, "from eve")])
+        # 4) a valid message of this group is replayed into another group
+        gid2 = n1.new_group("other", [n2.me]); n1.invite_group(gid2)
+        self.assertTrue(wait(lambda: gid2 in n2.groups))
+        deliver([good], gid=gid2)
+        # 5) timestamp far in the future, and far in the past
+        deliver([n1._make_msg(self.gid, "future", ts=time.time() + 5 * 86400)])
+        deliver([n1._make_msg(self.gid, "ancient", ts=time.time() - 40 * 86400)])
+        self.assertEqual(self.texts(n2), ["real"])
+        self.assertEqual(n2.group_history(gid2), [])
+
+    def test_non_member_gets_nothing(self):
+        n1 = self.n[0]
+        eve = T("eve", "HOST-EVE"); connect(n1, eve)
+        n1.send_group(self.gid, "secret"); time.sleep(0.2)
+        before = len(n1.bodies)
+        eve._send(n1.me, {"gs": {"gid": self.gid, "have": {}, "floor": 0}})
+        time.sleep(0.5)
+        self.assertEqual(len(n1.bodies), before)
+        self.assertFalse([e for e in eve.log if e[0] in ("g", "gs")])
+
+    def test_log_is_encrypted_on_disk_and_survives_restart(self):
+        n1, n2 = self.n[0], self.n[1]
+        n1.send_group(self.gid, "plaintext-marker-xyz")
+        self.assertTrue(wait(lambda: self.texts(n2) == ["plaintext-marker-xyz"]))
+        n1.flush_log()
+        self.assertNotIn(b"plaintext-marker-xyz", (n1.folder / "glog.bin").read_bytes())
+        n1 = restart(n1); self.n[0] = n1
+        self.assertEqual(self.texts(n1), ["plaintext-marker-xyz"])
+        n1.close(); fakenet.REG.pop(n1.host.lower())
+        (n1.folder / "glog.bin").write_bytes(b"corrupt")                # unreadable log: start empty, do not crash
+        n1 = T(n1.name, n1.host, folder=n1.folder); self.n[0] = n1
+        self.assertEqual(self.texts(n1), [])
+
+    def test_restarted_member_serves_its_stored_log(self):
+        n1, n2, n3, n4, n5 = self.n
+        self.off(n4)
+        n1.send_group(self.gid, "kept")
+        self.assertTrue(wait(lambda: self.texts(n3) == ["kept"]))
+        n3 = restart(n3); self.n[2] = n3                                # log is reloaded from disk
+        self.off(n1, n2, n5)
+        self.on(n4); n4.hello(n3.host, ask=True)
+        self.assertTrue(wait(lambda: self.texts(n4) == ["kept"]))
+
+    def test_seq_is_unique_when_the_clock_goes_backwards(self):
+        n1, n2 = self.n[0], self.n[1]
+        n1.send_group(self.gid, "one")
+        real = time.time
+        with mock.patch.object(whisper.time, "time", lambda: real() - 5.0):
+            n1.send_group(self.gid, "two")
+        n1.send_group(self.gid, "three")
+        self.assertTrue(wait(lambda: len(n2.group_history(self.gid)) == 3))
+        seqs = [r["s"] for r in n1.group_history(self.gid)]
+        self.assertEqual(len(set(seqs)), 3)
+
+    def test_seq_after_losing_the_log(self):
+        n1, n2 = self.n[0], self.n[1]
+        n1.send_group(self.gid, "one"); n1.send_group(self.gid, "two")
+        self.assertTrue(wait(lambda: self.texts(n2) == ["one", "two"]))
+        n1.close(); fakenet.REG.pop(n1.host.lower())
+        (n1.folder / "glog.bin").unlink()                                # the sender lost its history
+        n1 = T(n1.name, n1.host, folder=n1.folder); self.n[0] = n1
+        n1.hello(n2.host, ask=True)
+        self.assertTrue(wait(lambda: n2.me in n1.peers))
+        n1.send_group(self.gid, "three")                                # must not collide with an old (author, seq)
+        self.assertTrue(wait(lambda: self.texts(n2) == ["one", "two", "three"]))
+        self.assertTrue(wait(lambda: self.texts(n1) == ["one", "two", "three"]))   # and it re-learns its own history
+
+    def test_converges_with_different_caps(self):
+        n1, n2 = self.n[0], self.n[1]
+        self.off(n2, *self.n[2:])
+        for i in range(25):
+            n1.send_group(self.gid, f"m{i}")
+        n2.log_max = 10                                                  # n2 keeps fewer than n1
+        self.on(n2); n2.hello(n1.host, ask=True)
+        self.assertTrue(wait(lambda: len(n2.group_history(self.gid)) == 10))
+        self.assertEqual(self.texts(n2), [f"m{i}" for i in range(15, 25)])   # the newest 10
+        time.sleep(0.5)
+        mark1, mark2 = len(n1.bodies), len(n2.bodies)
+        for _ in range(3):
+            n1.sync_all(); n2.sync_all(); time.sleep(0.3)
+        # no endless resending of messages the other side evicted on purpose
+        self.assertEqual(gb_with_messages(n1, mark1) + gb_with_messages(n2, mark2), [])
+        self.assertEqual(len(n2.group_history(self.gid)), 10)
+
+    def test_many_large_messages_arrive_in_several_rounds(self):
+        n1, n2 = self.n[0], self.n[1]
+        self.off(n2, *self.n[2:])
+        texts = [f"{i:04d}" + "x" * 1996 for i in range(300)]
+        for t in texts:
+            n1.send_group(self.gid, t)
+        self.on(n2); n2.hello(n1.host, ask=True)
+        self.assertTrue(wait(lambda: len(n2.group_history(self.gid)) == 300, 30))
+        self.assertEqual(self.texts(n2), texts)
+        self.assertLess(max(len(p) for p in n1.sent + n2.sent), MAX_WIRE)
+        self.assertGreater(len(gb_with_messages(n1)), 5)                 # needed several batches
+
+    def test_known_hosts_only_for_peers_sharing_a_group(self):
+        n1 = self.n[0]
+        eve = T("eve", "HOST-EVE"); connect(n1, eve)
+        self.assertEqual(n1.known_hosts(), {w.host for w in self.n[1:]})
+        n1.close(); fakenet.REG.pop(n1.host.lower())
+        (n1.folder / "known.json").write_text(json.dumps({"ab" * 32: {"name": "x", "host": "bad\\host"},
+                                                          "cd" * 32: {"name": "y", "host": "good.host"}}))
+        n1 = T(n1.name, n1.host, folder=n1.folder); self.n[0] = n1
+        self.assertEqual(n1.known_hosts(), {"good.host"})
 
 
 class Images(Base):

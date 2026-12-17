@@ -56,8 +56,38 @@ per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Tele
   Mitglied eine Gruppe nicht, schickt es `need` und jedes Mitglied reicht die signierte Beschreibung nach.
 - TUI: `Ctrl+G` / "+ New group", Mitglieder nur aus aktuell bekannten Peers. Nicht erreichbare
   Mitglieder werden als "Not delivered to" gemeldet.
-- Gruppennachrichten haben keine Zustellbestätigung: "Not delivered" erkennt nur Verbindungsfehler
-  beim Senden, nicht, ob die Nachricht angekommen ist.
+- Textnachrichten sind vom Autor Ed25519-signiert (signierte Bytes: JSON mit gid, Autor-ID, seq, ts, name,
+  text). Die Originalbytes werden gespeichert und unverändert weitergereicht, damit jedes Mitglied prüfen
+  kann, wer geschrieben hat, auch wenn ein anderes Mitglied weiterleitet. Folge: keine Abstreitbarkeit.
+- `seq` = max(letzte+1, jetzt in ms), pro Gruppe persistiert. Empfänger prüfen: Signatur, Autor ist Mitglied,
+  gid stimmt, ts im Fenster [jetzt − 14 Tage, jetzt + 1 Tag], Längenlimits, keine Doppelung (Autor, seq).
+- Gruppenlog: jedes Mitglied hält pro Gruppe höchstens 500 Nachrichten und 14 Tage (`log_max`), verschlüsselt
+  in `glog.bin`. Eigene Nachrichten landen auch dann im Log, wenn niemand erreichbar war; das Log ist damit
+  die Sendewarteschlange für Gruppen.
+- Gossip-Sync: Ein Mitglied schickt eine Zusammenfassung `gs` (je Autor die gehaltenen seqs plus `floor`,
+  der älteste Zeitstempel, den es noch behält). Die Gegenseite antwortet mit einem Batch `gb` der fehlenden
+  Nachrichten, neueste zuerst, max. 40 KB bzw. 100 Nachrichten; `more` löst weitere Runden aus. Der Floor
+  verhindert endloses Nachsenden, wenn Mitglieder unterschiedliche Limits haben.
+- Sync-Auslöser: Peer taucht auf oder startet neu, ein Peer, an den ein Senden fehlschlug, grüßt erneut, eine
+  Gruppeneinladung wurde angenommen, eine empfangene Zusammenfassung wird mit einer eigenen beantwortet
+  (Gegenseitigkeit, schleifenbegrenzt), und alle 30 s ruft die TUI `sync_all` auf. Ein Mitglied holt also
+  Verpasstes von JEDEM erreichbaren Mitglied, auch wenn der ursprüngliche Absender nicht mehr da ist.
+- `known.json` merkt Name und Host von Peers, die mit mir eine Gruppe teilen (Host wird validiert). Nach einem
+  Neustart findet der Knock so wieder Gruppenmitglieder. Knock: je Host ein eigener Thread, Backoff 10 s bis 5 min.
+- Senden an einen Peer, dessen letzter Versand fehlschlug, wird 60 s lang sofort abgelehnt (ein neues Hello
+  hebt das auf), damit ein schlafender Rechner die Sendeschlange nicht blockiert.
+- TUI: Gruppenverlauf ist eine Liste, sortiert nach (Zeitstempel, Autor, seq). Nachträglich synchronisierte
+  Nachrichten werden an der richtigen Stelle eingefügt, der offene Chat wird neu gezeichnet; jede Nachricht
+  erscheint nur einmal, auch wenn sie live und per Sync ankommt. Der Verlauf wird beim Start aus dem Log geladen.
+  Ein Sync-Batch erzeugt EINE Meldung "N ältere Nachricht(en) synchronisiert in <Gruppe>", ein Klingelzeichen
+  und erhöht den Zähler. Eigene Gruppennachrichten erscheinen sofort.
+- Nicht erreichbare Mitglieder: "Not reachable now: ... they will get it when they are back online". "Not
+  delivered" beim Senden meldet nur Verbindungsfehler, keine Zustellbestätigung.
+- Grenzen: Alle müssen aktualisieren (alte Clients verwerfen neue Gruppennachrichten still; neue Clients
+  ignorieren deren Gruppentexte). Mitglieder können Nachrichten zurückhalten, aber nicht fälschen. Zeitstempel
+  sind vom Autor behauptet; hat ein Mitglied eine falsche Uhr, steht es an der falschen Stelle im Verlauf
+  (innerhalb des Fensters wird es akzeptiert). Sync braucht mindestens ein erreichbares Mitglied per Host.
+  Fotos sind nicht im Log und nicht im Sync (nur live).
 - Offen: keine UI zum Ändern der Mitglieder (Protokoll kann es), jeder bekannte Peer kann dich in eine
   Gruppe einladen (kein Opt-in), der Pipe-Pfad ist nur mit dem Test-Ersatz geprüft.
 
@@ -79,10 +109,15 @@ per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Tele
   `tests/fakenet.py`. Pipe-Pfad, Bilder und Benachrichtigungen müssen von Hand auf zwei echten
   Windows-Rechnern geprüft werden, idealerweise auch über die VLAN-Grenze.
 - Keine Forward Secrecy über einen Neustart hinaus (Sitzungsschlüssel wechselt erst beim Neustart).
-- Gruppen- und Direktnachrichten haben keine Zustellbestätigung (kein Ack/Retry), Nachrichten können
-  still verloren gehen.
-- Verlauf ist nur im Speicher, geht beim Beenden verloren. Kontakte (`contacts.json`), Gruppen
-  (`groups.json`) und Identität/Verified-Liste bleiben in `~/.lanwhisper/` erhalten.
+- Direktnachrichten (1:1) haben keine Zustellbestätigung, kein Log und keine Warteschlange: Eine Nachricht an
+  einen offline Peer schlägt fehl. Der 1:1-Verlauf ist nur im Speicher und geht beim Beenden verloren.
+- Gruppennachrichten haben ebenfalls keine Zustellbestätigung (kein Ack). Der Absender erfährt nicht, wer
+  sie hat; fehlende Nachrichten holt Sync nach, sobald ein Mitglied wieder erreichbar ist.
+- Gruppenlog `glog.bin` ist verschlüsselt, aber der Schlüssel wird per SHA-256 aus einer Konstante und dem
+  Identitätsschlüssel abgeleitet, der im selben Ordner liegt (`identity.key`). Das schützt nur vor beiläufigem
+  Lesen, nicht vor jemandem mit Zugriff auf den Ordner.
+- Kontakte (`contacts.json`), Gruppen (`groups.json`), Gruppenlog (`glog.bin`), bekannte Peers (`known.json`)
+  und Identität/Verified-Liste bleiben in `~/.lanwhisper/` erhalten.
 - Bilder: keine EXIF-Entfernung, keine Vorschau, keine Fortschrittsanzeige.
 - Kein Security-Audit; Prototyp-Stand.
 
@@ -106,4 +141,9 @@ per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Tele
 - Zustellbestätigungen (Acks) für Direkt- und Gruppennachrichten, mit Retry.
 - EXIF-Metadaten beim Senden von Fotos entfernen.
 - Fortschrittsanzeige für Bild-Übertragungen.
-- Optional: Lokale Nachrichtenhistorie persistieren (verschlüsselt auf Platte).
+- Zustellbestätigungen (Acks) für Direktnachrichten; für 1:1 eine Store-and-Forward-Warteschlange beim Absender
+  (wie das Gruppenlog), damit Nachrichten an offline Peers nicht verloren gehen.
+- Windows-DPAPI für den Gruppenlog-Schlüssel (`glog.bin`) statt Ableitung aus `identity.key` im selben Ordner.
+- Gruppen-Sync auf echten Windows-Rechnern testen, inkl. Offline-Szenario: A sendet, B ist aus, A geht offline,
+  B kommt online und holt die Nachricht von C per Sync. Dabei auch die 60-s-Sperre und den 30-s-Sync prüfen.
+- Optional: Direktchat-Verlauf verschlüsselt auf Platte persistieren (wie `glog.bin`).

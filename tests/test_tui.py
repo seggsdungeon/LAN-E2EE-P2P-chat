@@ -6,7 +6,7 @@ from unittest import mock
 import fakenet
 from fakenet import T
 import tui
-from textual.widgets import RadioSet
+from textual.widgets import RadioSet, RichLog
 
 PNG = b"\x89PNG\r\n\x1a\n" + os.urandom(70_000)
 
@@ -137,7 +137,8 @@ class Chat(Case):
         await self.link()
         self.bob.send(self.aid, "secret"); self.bob.send(self.aid, "again")
         self.assertTrue(await self.until(lambda: self.app.unread.get(self.bid) == 2))
-        self.assertEqual(self.popups, [("bob", "secret")])
+        self.assertEqual(len(self.popups), 1)                              # throttled: one popup for the burst
+        self.assertIn(self.popups[0], [("bob", "secret"), ("bob", "again")])   # packets may overtake each other
 
     async def test_popups_off(self):
         self.app.popups = "off"
@@ -145,6 +146,106 @@ class Chat(Case):
         self.bob.send(self.aid, "x")
         self.assertTrue(await self.until(lambda: self.app.unread.get(self.bid) == 1))
         self.assertEqual(self.popups, [])
+
+
+class GroupSync(Case):
+    async def group_of_three(self):
+        """app, bob and carol in the group 'team'; the group chat is open."""
+        await self.link()
+        self.carol = T("carol", "host-c")
+        self.app.connect("host-c")
+        self.assertTrue(await self.until(lambda: len(self.app.net.peers) == 2 and self.carol.peers))
+        self.bob.hello("host-c", ask=True)                                    # bob and carol know each other too
+        self.assertTrue(await self.until(lambda: self.carol.me in self.bob.peers and self.bob.me in self.carol.peers))
+        self.gid = self.app.net.new_group("team", [self.bid, self.carol.me])
+        self.app.refresh_list(); self.app.net.invite_group(self.gid)
+        self.assertTrue(await self.until(lambda: self.gid in self.bob.groups and self.gid in self.carol.groups))
+        self.key = "g:" + self.gid
+        self.app.show(self.key)
+
+    async def test_group_message_is_logged_and_shown_once(self):
+        await self.group_of_three()
+        await self.submit("hello team")
+        self.assertTrue(await self.until(lambda: self.app.history[self.key] == ["me: hello team"]))
+        self.assertTrue(await self.until(lambda: ("g", "team", "alice", "hello team") in self.bob.log))
+        self.app.sync_groups(); await self.pilot.pause(0.5)                 # the periodic sync must not duplicate it
+        self.assertEqual(self.app.history[self.key], ["me: hello team"])
+
+    async def test_unreachable_members_are_told_it_will_sync(self):
+        await self.group_of_three()
+        del fakenet.REG["host-c"]
+        await self.submit("anyone?")
+        self.assertTrue(await self.until(lambda: any("back online" in m for m, _ in self.notes)))
+        self.assertEqual(self.app.history[self.key], ["me: anyone?"])        # shown although carol was unreachable
+
+    async def test_backfill_after_being_away(self):
+        await self.group_of_three()
+        del fakenet.REG["host-app"]                                           # the app is unreachable
+        self.bob.send_group(self.gid, "while you were away")
+        self.assertTrue(await self.until(lambda: ("g", "team", "bob", "while you were away") in self.carol.log))
+        del fakenet.REG["host-b.corp.local"]                                  # and the sender leaves
+        fakenet.REG["host-app"] = self.app.net
+        self.app.show(self.bid)                                               # another chat is open
+        bells = len(self.bells)
+        self.app.net.hello("host-c", ask=True)                                # back online
+        self.app.sync_groups()                                                # (the 30 s timer)
+        self.assertTrue(await self.until(lambda: "bob: while you were away" in self.app.history[self.key]))
+        self.assertTrue(any("synced" in m.lower() and "team" in m for m, _ in self.notes), self.notes)
+        self.assertEqual(self.app.unread.get(self.key), 1)
+        self.assertEqual(len(self.bells), bells + 1)                          # one bell for the whole batch
+        self.assertEqual(self.popups, [])                                     # no popup storm
+
+    async def test_out_of_order_message_rerenders_the_open_chat(self):
+        await self.group_of_three()
+        now = time.time()
+        self.app.group_message(self.gid, self.carol.me, "carol", 2, now, "newer", True)
+        self.app.group_message(self.gid, self.carol.me, "carol", 1, now - 100, "older", False)
+        self.assertEqual(self.app.history[self.key], ["carol: older", "carol: newer"])
+        self.assertEqual(len(self.app.query_one(RichLog).lines), 2)
+        self.app.group_message(self.gid, self.carol.me, "carol", 1, now - 100, "older", False)   # duplicate
+        self.assertEqual(self.app.history[self.key], ["carol: older", "carol: newer"])
+        mine = self.app.net.me
+        self.app.group_message(self.gid, mine, "alice", 3, now + 1, "mine", True)
+        self.assertEqual(self.app.history[self.key][-1], "me: mine")
+
+    async def test_live_group_message_notifies_once(self):
+        await self.group_of_three()
+        self.app.show(self.bid)
+        self.bob.send_group(self.gid, "hey")
+        self.assertTrue(await self.until(lambda: self.app.unread.get(self.key) == 1))
+        self.assertEqual((len(self.bells), self.popups), (1, [("team", "New message from bob")]))
+        self.app.show(self.key)
+        self.assertEqual(self.app.unread, {})
+
+    async def test_history_survives_restart(self):
+        folder = Path(tempfile.mkdtemp())
+        app1 = tui.ChatApp("zed", folder, host="host-z")
+        async with app1.run_test(size=(120, 40)) as pilot1:
+            gid = app1.net.new_group("solo", [self.bob.me])                   # bob is not reachable: stays queued
+            app1.refresh_list(); app1.show("g:" + gid)
+            inp = app1.query_one("#msg"); inp.value = "remember me"
+            await pilot1.press("enter")
+            for _ in range(60):
+                if app1.history.get("g:" + gid) == ["me: remember me"]:
+                    break
+                await pilot1.pause(0.05)
+            self.assertEqual(app1.history["g:" + gid], ["me: remember me"])
+        app2 = tui.ChatApp("zed", folder, host="host-z")
+        async with app2.run_test(size=(120, 40)):
+            self.assertEqual(app2.history["g:" + gid], ["me: remember me"])
+            self.assertTrue(any("solo" in str(i.query_one(tui.Label).render()) for i in app2.query_one("#chats").children))
+
+    async def test_knock_backs_off_and_includes_known_hosts(self):
+        await self.group_of_three()
+        calls = []
+        orig = fake_pipe_send
+        with mock.patch.object(tui.Net, "_pipe_send", lambda s, h, d: (calls.append(h), orig(s, h, d))[1]):
+            self.app.pending.clear(); self.app.pending["nowhere"] = "nowhere"
+            self.app.knock_once(); await self.pilot.pause(0.4)
+            self.app.knock_once(); await self.pilot.pause(0.4)
+            self.assertEqual(calls.count("nowhere"), 1)                       # second pass: still backing off
+            self.assertIn("host-b.corp.local", calls)                         # group member host is greeted too
+            self.assertIn("host-c", calls)
 
 
 class Images(Case):
