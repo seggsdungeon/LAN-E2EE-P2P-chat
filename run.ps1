@@ -1,9 +1,9 @@
 # Update LAN-Whisper from git and start the TUI (Windows PowerShell 5.1+ / PowerShell 7).
-# Usage:  .\run.ps1 [name] [tui.py options]     (name defaults to the Windows user name)
+# Usage:  .\run.ps1 [name] [tui.py options]     (name defaults to this computer's host name)
 # If scripts are blocked:  powershell -ExecutionPolicy Bypass -File .\run.ps1 Alice
 # Other branch:            $env:BRANCH = "main"; .\run.ps1 Alice
 param(
-    [string]$Name = $env:USERNAME,
+    [string]$Name = $(if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { "chat" }),
     [Parameter(ValueFromRemainingArguments = $true)] [string[]]$Rest
 )
 $ErrorActionPreference = "Stop"

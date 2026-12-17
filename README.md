@@ -21,7 +21,8 @@ git switch claude/charming-dijkstra-rdjii2
 .\run.ps1 Alice
 ```
 
-In Git Bash use `./run.sh Alice`. Both scripts update the branch, install the dependencies
+Without a name the computer's host name is used. Double-click `run.cmd` in Explorer to start
+without a console; in Git Bash use `./run.sh Alice`. Both scripts update the branch, install the dependencies
 and start `tui.py` with the given name.
 
 Peers are not discovered automatically. Add one with `Ctrl+N` by hostname, IP address or MAC.
@@ -57,6 +58,7 @@ python tui.py NAME [--dir DIR] [--no-bell] [--popups off|name|text]
 | `whisper.py`            | Core: identity, key exchange, encryption, pipe transport, groups, photos |
 | `tui.py`                | Textual user interface, notifications, commands                  |
 | `run.ps1`               | Windows start script: update branch, install dependencies, run   |
+| `run.cmd`               | Double-click launcher for Explorer, runs `run.ps1`               |
 | `run.sh`                | Same as `run.ps1`, for Git Bash                                  |
 | `tests/fakenet.py`      | In-memory stand-in for the named pipe, used by the tests         |
 | `tests/test_whisper.py` | Protocol, group and photo tests                                  |

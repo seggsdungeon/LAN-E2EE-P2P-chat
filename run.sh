@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Update LAN-Whisper from git and start the TUI.
-# Usage: ./run.sh [name] [tui.py options]     (name defaults to the Windows/Unix user name)
+# Usage: ./run.sh [name] [tui.py options]     (name defaults to this computer's host name)
 # Override the branch with: BRANCH=main ./run.sh
 set -euo pipefail
 
@@ -19,7 +19,7 @@ git pull --ff-only origin "$BRANCH"
 echo "== Checking dependencies =="
 "$PY" -m pip install -q --disable-pip-version-check textual pynacl
 
-NAME="${1:-${USERNAME:-${USER:-chat}}}"
+NAME="${1:-$(hostname)}"
 [ $# -gt 0 ] && shift
 echo "== Starting as $NAME =="
 exec "$PY" tui.py "$NAME" "$@"
