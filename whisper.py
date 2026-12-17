@@ -380,14 +380,23 @@ class Whisper:
     def listen_pipe(self):
         if sys.platform != "win32":
             return                                          # Prototyp: Pipes nur unter Windows
+        last = None
         while True:
             try:
                 listener = _open_pipe_listener(PIPE_NAME)
+                last = None
                 while True:
                     conn = listener.accept()
                     threading.Thread(target=self._handle_pipe, args=(conn,), daemon=True).start()
             except OSError as e:
-                self.on_error(f"Pipe-Server fehlgeschlagen: {e}")
+                msg = f"Pipe-Server fehlgeschlagen: {e}"
+                if getattr(e, "winerror", None) == 5:       # FIRST_PIPE_INSTANCE: der Name ist schon vergeben
+                    msg += (" - another LAN-Whisper is probably already running on this computer (other window, "
+                            "other user account) and owns the pipe. Only one instance per computer can receive; "
+                            "close the other one.")
+                if msg != last:                              # nicht alle 5 s dieselbe Meldung zeigen
+                    self.on_error(msg)
+                    last = msg
                 time.sleep(5)
 
     def _handle_pipe(self, conn):
