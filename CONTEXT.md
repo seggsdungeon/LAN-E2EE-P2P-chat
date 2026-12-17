@@ -23,6 +23,19 @@ Jede Nachricht wird vor dem Versand mit NaCl `Box` (X25519 + XSalsa20-Poly1305) 
 der Transport sieht nur noch Ciphertext. Peer-Identität = Ed25519-Fingerprint, manuell verifizierbar
 per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Telefon).
 
+## Gruppen
+- Kein Gruppenschlüssel: Fan-out. Der Absender verschlüsselt jede Gruppennachricht einzeln für jedes
+  Mitglied (bestehende NaCl-Box) und schickt sie über den Transport, den er zu diesem Mitglied hat.
+  Dadurch auch cross-VLAN über Pipes, solange der Absender jedes Mitglied direkt erreicht.
+- Gruppenbeschreibung (id, name, owner, members, v) ist vom Ersteller Ed25519-signiert; Mitglieder
+  prüfen die Signatur, Änderungen nur vom Ersteller mit höherem `v`. Gespeichert in `groups.json`.
+- Verlorene Einladung: der Ersteller reicht sie nach, wenn ein Mitglied (wieder) auftaucht; kennt ein
+  Mitglied eine Gruppe nicht, schickt es `need` und jedes Mitglied reicht die signierte Beschreibung nach.
+- TUI: `Ctrl+G` / "+ New group", Mitglieder nur aus aktuell bekannten Peers. Nicht erreichbare
+  Mitglieder werden als "Not delivered to" gemeldet.
+- Offen: keine UI zum Ändern der Mitglieder (Protokoll kann es), jeder bekannte Peer kann dich in eine
+  Gruppe einladen (kein Opt-in), Gruppen-Fan-out ist unbestätigt wie UDP, Pipe-Pfad weiterhin ungetestet.
+
 ## Bekannte Lücken / offen
 - Named-Pipe-Transport ist nur Windows (per `multiprocessing.connection`, `family="AF_PIPE"`),
   in der Entwicklungs-Sandbox (Linux) nicht lauffähig getestet — nur der UDP-Pfad wurde

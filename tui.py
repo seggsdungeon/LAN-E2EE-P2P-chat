@@ -6,7 +6,8 @@ from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, ListItem, ListView, RadioButton, RadioSet, RichLog
+from rich.text import Text
+from textual.widgets import Button, Input, Label, ListItem, ListView, RadioButton, RadioSet, RichLog, SelectionList
 
 from whisper import Whisper, addr_label, fingerprint
 
@@ -52,6 +53,12 @@ class Net(Whisper):
     def on_text(self, pid, text):
         self.app.call_from_thread(self.app.add_line, pid, f"{self.peers[pid]['name']}: {text}")
 
+    def on_group(self, gid):
+        self.app.call_from_thread(self.app.group_added, gid)
+
+    def on_group_text(self, pid, gid, text):
+        self.app.call_from_thread(self.app.add_line, "g:" + gid, f"{self.peers[pid]['name']}: {text}")
+
     def on_error(self, text):
         self.app.call_from_thread(self.app.notify, text, severity="error", markup=False)
 
@@ -83,6 +90,33 @@ class AddChat(ModalScreen):
         self.submit()
 
 
+class NewGroup(ModalScreen):
+    BINDINGS = [("escape", "dismiss", "Cancel")]
+
+    def __init__(self, peers):
+        super().__init__()
+        self.peers = peers                                   # [(pid, label)]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Label("New group (space = select members)")
+            yield Input(placeholder="Group name", id="gname")
+            yield SelectionList(*[(Text(label), pid) for pid, label in self.peers])
+            yield Button("Create", variant="primary")
+
+    def submit(self):
+        name = self.query_one("#gname", Input).value.strip()
+        members = list(self.query_one(SelectionList).selected)
+        if name and members:
+            self.dismiss((name, members))
+
+    def on_button_pressed(self):
+        self.submit()
+
+    def on_input_submitted(self):
+        self.submit()
+
+
 class Verify(ModalScreen):
     def __init__(self, text):
         super().__init__()
@@ -103,11 +137,13 @@ class ChatApp(App):
     #side { width: 32; border-right: solid $primary; }
     #side Button { width: 100%; }
     RichLog { height: 1fr; }
-    AddChat, Verify { align: center middle; }
+    AddChat, NewGroup, Verify { align: center middle; }
     #box { width: 60; height: auto; border: solid $primary; padding: 1; background: $surface; }
     #kind { width: 100%; }
+    SelectionList { height: 10; }
     """
-    BINDINGS = [("ctrl+n", "add", "Add chat"), ("ctrl+t", "verify", "Verify"), ("ctrl+q", "quit", "Quit")]
+    BINDINGS = [("ctrl+n", "add", "Add chat"), ("ctrl+g", "group", "New group"),
+                ("ctrl+t", "verify", "Verify"), ("ctrl+q", "quit", "Quit")]
 
     def __init__(self, name, folder, ip, port):
         super().__init__()
@@ -119,6 +155,7 @@ class ChatApp(App):
         with Horizontal():
             with Vertical(id="side"):
                 yield Button("+ Add chat", id="add")
+                yield Button("+ New group (ctrl+g)", id="group")
                 yield Button("Verify (ctrl+t)", id="verify")
                 yield ListView(id="chats")
                 yield Button("Exit (ctrl+q)", id="exit", variant="error")
@@ -132,6 +169,7 @@ class ChatApp(App):
         saved = json.loads(self.contacts_file.read_text()) if self.contacts_file.exists() else []
         for kind, value in saved:
             self.connect(kind, value)
+        self.refresh_list()                                  # gespeicherte Gruppen sofort anzeigen
         for target, args in ((self.net.listen, (self.net.sock,)), (self.net.listen, (self.net.disc,)),
                              (self.net.announce, ()), (self.net.listen_pipe, ()), (self.knock, ())):
             threading.Thread(target=target, args=args, daemon=True).start()
@@ -170,37 +208,62 @@ class ChatApp(App):
     def refresh_list(self):
         online = {tuple(p["addr"]) for p in list(self.net.peers.values())}
         rows = [(pid, self.net.label(pid)) for pid in list(self.net.peers)]
+        rows += [("g:" + gid, f"# {g['name']} ({len(g['members'])})") for gid, g in list(self.net.groups.items())]
         rows += [(None, f"{t} (waiting)") for t, a in self.pending.items() if tuple(a) not in online]
         view = self.query_one("#chats", ListView)
         view.clear()
-        for pid, text in rows:
+        for key, text in rows:
             item = ListItem(Label(text, markup=False))
-            item.pid = pid
+            item.key = key                                   # Peer-ID oder "g:<gruppen-id>"
             view.append(item)
 
     def peer_found(self, pid):
         self.history.setdefault(pid, [])
         self.refresh_list()
 
-    def add_line(self, pid, line):
-        self.history.setdefault(pid, []).append(line)
-        if pid == self.current:
+    def group_added(self, gid):
+        self.history.setdefault("g:" + gid, [])
+        self.refresh_list()
+        self.notify(f"Added to group {self.net.groups[gid]['name']}", markup=False)
+
+    def add_line(self, key, line):
+        self.history.setdefault(key, []).append(line)
+        if key == self.current:
             self.query_one(RichLog).write(line)
         else:
-            self.notify(line[:80], markup=False)
+            where = f"[{self.net.groups[key[2:]]['name']}] " if key.startswith("g:") else ""
+            self.notify(where + line[:80], markup=False)
 
-    def show(self, pid):
-        self.current = pid
-        self.query_one("#title", Label).update(f"{self.net.label(pid)}  {addr_label(self.net.peers[pid]['addr'])}")
+    def title_of(self, key):
+        if key.startswith("g:"):
+            g = self.net.groups[key[2:]]
+            return f"# {g['name']}  ({len(g['members'])} members)"
+        return f"{self.net.label(key)}  {addr_label(self.net.peers[key]['addr'])}"
+
+    def show(self, key):
+        self.current = key
+        self.query_one("#title", Label).update(self.title_of(key))
         log = self.query_one(RichLog)
         log.clear()
-        for line in self.history.get(pid, []):
+        for line in self.history.get(key, []):
             log.write(line)
         self.query_one("#msg", Input).focus()
 
     def on_list_view_selected(self, event):
-        if event.item.pid:
-            self.show(event.item.pid)
+        if getattr(event.item, "key", None):
+            self.show(event.item.key)
+
+    def send_group(self, gid, text):
+        """Fan-out im Hintergrund, Pipe-Verbindungen koennen dauern."""
+        try:
+            missed = self.net.send_group(gid, text)
+        except Exception as e:
+            self.call_from_thread(self.notify, str(e), severity="error", markup=False)
+            return
+        if missed:
+            names = [self.net.peers[p]["name"] if p in self.net.peers else f"#{p[:4]} (offline)" for p in missed]
+            self.call_from_thread(self.notify, "Not delivered to: " + ", ".join(names),
+                                  severity="warning", markup=False)
 
     def on_input_submitted(self, event):
         text = event.value.strip()
@@ -209,17 +272,22 @@ class ChatApp(App):
         if not self.current:
             self.notify("Select a chat first")
             return
-        try:
-            self.net.send(self.current, text)
-        except OSError as e:
-            self.notify(str(e), severity="error", markup=False)
-            return
+        if self.current.startswith("g:"):
+            threading.Thread(target=self.send_group, args=(self.current[2:], text), daemon=True).start()
+        else:
+            try:
+                self.net.send(self.current, text)
+            except OSError as e:
+                self.notify(str(e), severity="error", markup=False)
+                return
         self.add_line(self.current, f"me: {text}")
         event.input.value = ""
 
     def on_button_pressed(self, event):
         if event.button.id == "add":
             self.action_add()
+        elif event.button.id == "group":
+            self.action_group()
         elif event.button.id == "verify":
             self.action_verify()
         elif event.button.id == "exit":
@@ -231,10 +299,26 @@ class ChatApp(App):
                 self.connect(*result)
         self.push_screen(AddChat(), done)
 
+    def action_group(self):
+        peers = [(pid, self.net.label(pid)) for pid in list(self.net.peers)]
+        if not peers:
+            return self.notify("No peers online yet")
+
+        def done(result):
+            if result:
+                gid = self.net.new_group(*result)
+                self.history.setdefault("g:" + gid, [])
+                self.refresh_list()
+                threading.Thread(target=self.net.invite_group, args=(gid,), daemon=True).start()
+                self.show("g:" + gid)
+        self.push_screen(NewGroup(peers), done)
+
     def action_verify(self):
         pid = self.current
         if not pid:
             return self.notify("Select a chat first")
+        if pid.startswith("g:"):
+            return self.notify("Verify each member in their own chat")
 
         def done(ok):
             if ok:

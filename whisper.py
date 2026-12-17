@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""LAN-Whisper: E2E-verschluesselter Direktchat (Prototyp, Windows + Linux).
+"""LAN-Whisper: E2E-verschluesselter Direktchat und Gruppen (Prototyp, Windows + Linux).
 
 Zwei Transportwege, beide hinter derselben Verschluesselung:
   - udp:  gleiches Subnetz, Auto-Discovery per Multicast
   - pipe: SMB Named Pipes, Windows-zu-Windows, auch ueber VLAN-Grenzen
           (dort, wo nur SMB/RDP/PING zwischen VLANs freigegeben sind)
+
+Gruppen: kein Gruppenschluessel. Der Absender verschluesselt jede Nachricht einzeln fuer jedes
+Mitglied (Fan-out) und nutzt dafuer den Transport, den er zu diesem Mitglied ohnehin hat.
+Die Gruppenbeschreibung (ID, Name, Mitglieder) ist vom Ersteller signiert.
 """
-import argparse, base64, hashlib, json, socket, struct, sys, threading, time
+import argparse, base64, hashlib, json, os, re, socket, struct, sys, threading, time
 from pathlib import Path
 
 from nacl.public import Box, PrivateKey, PublicKey
@@ -96,9 +100,12 @@ class Whisper:
         self.me = bytes(self.identity.verify_key).hex()
         self.trustfile = folder / "verified.json"
         self.verified = set(json.loads(self.trustfile.read_text())) if self.trustfile.exists() else set()
+        self.groupfile = folder / "groups.json"
+        self.groups = json.loads(self.groupfile.read_text()) if self.groupfile.exists() else {}
         self.peers = {}
         self.counter = 0
         self.lock = threading.Lock()
+        self.sendlocks = {}                                 # pro Peer: Zaehler + Senden am Stueck
 
         # Socket fuer Nachrichten (eigener Port) und zum Senden der Ankuendigungen
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -198,12 +205,20 @@ class Whisper:
             self.on_peer(pid)
         if new or info.get("ask"):
             self.hello(addr)                                # direkt antworten
+        if new:
+            self.reinvite(pid)                              # Gruppen nachreichen (Einladung evtl. verloren)
 
     def on_peer(self, pid):
         print(f"* {self.label(pid)} ist online")
 
     def on_text(self, pid, text):
         print(f"[{self.label(pid)}] {text}")
+
+    def on_group(self, gid):
+        print(f"* Gruppe {self.groups[gid]['name']}")
+
+    def on_group_text(self, pid, gid, text):
+        print(f"[{self.groups[gid]['name']}] {self.peers[pid]['name']}: {text}")
 
     def on_error(self, text):
         print(f"! {text}")
@@ -217,7 +232,22 @@ class Whisper:
         if data["from"] != pid or data["to"] != self.me or data["n"] <= peer["last"]:
             return                                          # gespiegelt oder wiederholt
         peer["last"] = data["n"]
-        self.on_text(pid, clean(data["text"], 2000))
+        if "grp" in data:                                   # Gruppenbeschreibung (Einladung/Nachreichen)
+            gid = self._accept_group(data["grp"]["d"], data["grp"]["sig"])
+            if gid:
+                self.on_group(gid)
+        elif "need" in data:                                # jemand kennt die Gruppe noch nicht
+            g = self.groups.get(data["need"])
+            if g and pid in g["members"]:
+                self._send(pid, {"grp": {"d": g["blob"], "sig": g["sig"]}})
+        elif "g" in data:
+            g = self.groups.get(data["g"])
+            if g is None:
+                self._send(pid, {"need": data["g"]})        # Einladung kam nicht an: anfordern
+            elif pid in g["members"]:
+                self.on_group_text(pid, data["g"], clean(data["text"], 2000))
+        else:
+            self.on_text(pid, clean(data["text"], 2000))
 
     def label(self, pid):
         mark = "OK" if pid in self.verified else "?"
@@ -250,12 +280,84 @@ class Whisper:
             return hits[0]
         print("! Unbekannt" if not hits else "! Mehrdeutig, nimm name#abcd (siehe /list)")
 
+    def _send(self, pid, body):
+        """Einen Body fuer genau einen Peer verschluesseln und senden."""
+        with self.sendlocks.setdefault(pid, threading.Lock()):   # Zaehler pro Peer streng aufsteigend
+            with self.lock:
+                self.counter += 1
+                n = self.counter
+            peer = self.peers[pid]
+            plain = json.dumps({"from": self.me, "to": pid, "n": n, **body})
+            data = peer["box"].encrypt(plain.encode())
+            self._wire({"type": "msg", "id": self.me, "data": b64(data)}, peer["addr"])
+
     def send(self, pid, text):
-        self.counter += 1
-        peer = self.peers[pid]
-        plain = json.dumps({"from": self.me, "to": pid, "n": self.counter, "text": text[:2000]})
-        data = peer["box"].encrypt(plain.encode())
-        self._wire({"type": "msg", "id": self.me, "data": b64(data)}, peer["addr"])
+        self._send(pid, {"text": text[:2000]})
+
+    # ---- Gruppen ----------------------------------------------------------
+
+    def _accept_group(self, blob, sig):
+        """Signierte Gruppenbeschreibung pruefen und speichern. Gibt die ID zurueck, wenn neu/aktualisiert."""
+        raw = unb64(blob)
+        d = json.loads(raw)
+        gid, owner, members = d["id"], d["owner"], d["members"]
+        VerifyKey(bytes.fromhex(owner)).verify(raw, unb64(sig))       # muss vom Ersteller stammen
+        isid = lambda x, n: isinstance(x, str) and re.fullmatch(r"[0-9a-f]{%d}" % n, x)
+        if not (isid(gid, 32) and isid(owner, 64) and isinstance(members, list) and 2 <= len(members) <= 50
+                and all(isid(m, 64) for m in members) and owner in members and self.me in members
+                and isinstance(d["v"], int)):
+            return None
+        old = self.groups.get(gid)
+        if old and (old["owner"] != owner or old["v"] >= d["v"]):
+            return None                                     # fremder Ersteller oder nicht neuer
+        self.groups[gid] = {"name": clean(d["name"], 32) or "group", "owner": owner,
+                            "members": sorted(set(members)), "v": d["v"], "blob": blob, "sig": sig}
+        self.groupfile.write_text(json.dumps(self.groups))
+        return gid
+
+    def new_group(self, name, members):
+        """Gruppe anlegen (nur lokal, schnell). Danach invite_group() aufrufen."""
+        members = sorted({self.me, *members})
+        if not 2 <= len(members) <= 50:
+            raise ValueError("a group needs 2-50 members")
+        gid = os.urandom(16).hex()
+        raw = json.dumps({"id": gid, "name": clean(name, 32), "owner": self.me, "members": members, "v": 1}).encode()
+        sig = self.identity.sign(raw).signature
+        self._accept_group(b64(raw), b64(sig))
+        return gid
+
+    def invite_group(self, gid):
+        """Beschreibung an alle bekannten Mitglieder schicken (kann bei Pipes dauern, im Thread aufrufen)."""
+        g = self.groups[gid]
+        for pid in g["members"]:
+            if pid != self.me and pid in self.peers:
+                try:
+                    self._send(pid, {"grp": {"d": g["blob"], "sig": g["sig"]}})
+                except OSError as e:
+                    self.on_error(f"Einladung an {pid[:4]}: {e}")
+
+    def reinvite(self, pid):
+        """Ein Peer taucht (wieder) auf: eigene Gruppen mit ihm erneut zustellen."""
+        for gid, g in list(self.groups.items()):
+            if g["owner"] == self.me and pid in g["members"]:
+                try:
+                    self._send(pid, {"grp": {"d": g["blob"], "sig": g["sig"]}})
+                except OSError:
+                    pass                                    # kommt beim naechsten Auftauchen wieder
+
+    def send_group(self, gid, text):
+        """Fan-out an alle Mitglieder. Gibt die IDs zurueck, die nicht erreicht wurden."""
+        missed = []
+        for pid in self.groups[gid]["members"]:
+            if pid == self.me:
+                continue
+            try:
+                if pid not in self.peers:
+                    raise OSError("offline")
+                self._send(pid, {"g": gid, "text": text[:2000]})
+            except OSError:
+                missed.append(pid)
+        return missed
 
     def command(self, line):
         cmd, _, rest = line.partition(" ")
