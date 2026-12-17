@@ -1,1 +1,75 @@
-# LAN-E2EE-P2P-chat
+# LAN-Whisper
+
+End-to-end encrypted direct and group chat for a local network. There is no server and no
+internet access: peers talk directly over SMB named pipes. Messages and photos are encrypted
+with NaCl Box (X25519 + XSalsa20-Poly1305) before they leave the process.
+
+The app is a terminal UI (Textual). It runs on Windows only, because the transport is the
+named pipe `\\host\pipe\lanwhisper`. Linux and macOS can run the code and the tests, not chat.
+
+## Requirements
+
+- Windows, Python 3.10 or newer on `PATH`, Git
+- Python packages `textual` and `pynacl` (the start scripts install them)
+
+## Quick start
+
+```powershell
+git clone https://github.com/seggsdungeon/LAN-E2EE-P2P-chat.git
+cd LAN-E2EE-P2P-chat
+git switch claude/charming-dijkstra-rdjii2
+.\run.ps1 Alice
+```
+
+In Git Bash use `./run.sh Alice`. Both scripts update the branch, install the dependencies
+and start `tui.py` with the given name.
+
+Peers are not discovered automatically. Add one with `Ctrl+N` by hostname, IP address or MAC.
+A MAC is resolved through the ARP table and only works for hosts in the same subnet that
+were pinged before.
+
+## Key bindings
+
+| Key / command | Action                                           |
+|---------------|--------------------------------------------------|
+| `Ctrl+N`      | Add chat (hostname, IP or MAC)                   |
+| `Ctrl+G`      | New group (members from known peers)             |
+| `Ctrl+T`      | Verify the fingerprint of the open chat          |
+| `Ctrl+O`      | Open the latest photo of the open chat           |
+| `Ctrl+Q`      | Quit                                             |
+| `/img <path>` | Send a photo (JPEG, PNG, GIF, WebP; max 5 MB)    |
+
+## Options
+
+```text
+python tui.py NAME [--dir DIR] [--no-bell] [--popups off|name|text]
+```
+
+- `--dir DIR`: data directory (default `~/.lanwhisper`)
+- `--no-bell`: no bell or terminal alert for new messages
+- `--popups`: Windows toast notifications. `name` (default) shows only the sender,
+  `text` also shows the message text, `off` disables them
+
+## Files
+
+| File                    | Purpose                                                          |
+|-------------------------|------------------------------------------------------------------|
+| `whisper.py`            | Core: identity, key exchange, encryption, pipe transport, groups, photos |
+| `tui.py`                | Textual user interface, notifications, commands                  |
+| `run.ps1`               | Windows start script: update branch, install dependencies, run   |
+| `run.sh`                | Same as `run.ps1`, for Git Bash                                  |
+| `tests/fakenet.py`      | In-memory stand-in for the named pipe, used by the tests         |
+| `tests/test_whisper.py` | Protocol, group and photo tests                                  |
+| `tests/test_tui.py`     | Headless UI tests using Textual's Pilot                          |
+| `CONTEXT.md`            | Design notes and open points (German)                            |
+| `.gitignore`            | Ignored files (caches, local data)                               |
+
+## Tests
+
+```sh
+pip install textual pynacl
+python3 -m unittest discover -s tests -v
+```
+
+The tests run on any platform but use `tests/fakenet.py` instead of the named pipe. The
+Windows pipe code and its ACL are not covered; test them by hand on two Windows machines.

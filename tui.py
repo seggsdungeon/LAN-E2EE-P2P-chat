@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """TUI for whisper.py. Needs: pip install textual pynacl"""
-import argparse, base64, json, os, re, socket, subprocess, sys, threading, time
+import argparse, base64, json, os, queue, re, subprocess, sys, threading, time
 from pathlib import Path
 
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from rich.text import Text
-from textual.widgets import Button, Input, Label, ListItem, ListView, RadioButton, RadioSet, RichLog, SelectionList
+from textual.widgets import Button, Input, Label, ListItem, ListView, RichLog, SelectionList
 
 from whisper import Whisper, addr_label, fingerprint
 
-MSG_PORT = 47778
+MAC_RE = re.compile(r"[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}")
+HOSTNAME_RE = re.compile(r"[A-Za-z0-9._-]{1,255}")
+IPV4_RE = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
 
 
 def mac_to_ip(mac):
@@ -29,17 +31,33 @@ def mac_to_ip(mac):
     raise ValueError("MAC not in ARP table (ping the device first, or use IP/DNS)")
 
 
-def resolve(kind, value):
-    """Return ('udp', (ip, port)) or ('pipe', hostname)."""
-    if kind == "pipe":
-        return "pipe", value.strip()
-    if kind == "mac":
-        return "udp", (mac_to_ip(value), MSG_PORT)
-    host, _, port = value.partition(":")
-    if kind == "ip":
-        socket.inet_aton(host)
-    info = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)
-    return "udp", (info[0][4][0], int(port or MSG_PORT))
+def resolve(value):
+    """Host string for a typed value: host name or IP as is, a MAC via the ARP table. No DNS lookup."""
+    value = value.strip().lstrip("\\")
+    if MAC_RE.fullmatch(value):
+        return mac_to_ip(value)
+    if not HOSTNAME_RE.fullmatch(value):
+        raise ValueError("not a valid host name or address")
+    return value
+
+
+def short(host):
+    """Vergleichsform: Hostname ohne Domain (WAP1.corp.local -> wap1), IPv4 unveraendert."""
+    host = host.lower()
+    return host if IPV4_RE.fullmatch(host) else host.split(".")[0]
+
+
+def open_file(path):
+    """Mit dem Standardprogramm oeffnen. False, wenn das nicht geht."""
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)
+        else:
+            subprocess.Popen(["xdg-open", path], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
 
 
 # Windows-Toast ueber PowerShell (WinRT). Titel/Text kommen aus Umgebungsvariablen, nie aus dem
@@ -87,29 +105,29 @@ class Net(Whisper):
     def on_group_text(self, pid, gid, text):
         self.app.call_from_thread(self.app.incoming, "g:" + gid, self.peers[pid]["name"], text)
 
+    def on_image(self, pid, name, path):
+        self.app.call_from_thread(self.app.image_received, pid, self.peers[pid]["name"], name, path)
+
+    def on_group_image(self, pid, gid, name, path):
+        self.app.call_from_thread(self.app.image_received, "g:" + gid, self.peers[pid]["name"], name, path)
+
     def on_error(self, text):
         self.app.call_from_thread(self.app.notify, text, severity="error", markup=False)
 
 
 class AddChat(ModalScreen):
-    KINDS = ("ip", "dns", "mac", "pipe")
     BINDINGS = [("escape", "dismiss", "Cancel")]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="box"):
             yield Label("Add chat")
-            with RadioSet(id="kind"):
-                yield RadioButton("IP address", value=True)
-                yield RadioButton("DNS name")
-                yield RadioButton("MAC address")
-                yield RadioButton("Named pipe (cross-VLAN, Windows)")
-            yield Input(placeholder="10.0.0.5 / host.domain / aa:bb:cc:dd:ee:ff / WAP183445", id="target")
+            yield Input(placeholder="hostname / IP / MAC, e.g. WAP183445", id="target")
             yield Button("Connect", variant="primary")
 
     def submit(self):
         value = self.query_one("#target", Input).value.strip()
         if value:
-            self.dismiss((self.KINDS[self.query_one(RadioSet).pressed_index], value))
+            self.dismiss(value)
 
     def on_button_pressed(self):
         self.submit()
@@ -167,19 +185,20 @@ class ChatApp(App):
     RichLog { height: 1fr; }
     AddChat, NewGroup, Verify { align: center middle; }
     #box { width: 60; height: auto; border: solid $primary; padding: 1; background: $surface; }
-    #kind { width: 100%; }
     SelectionList { height: 10; }
     """
     BINDINGS = [("ctrl+n", "add", "Add chat"), ("ctrl+g", "group", "New group"),
-                ("ctrl+t", "verify", "Verify"), ("ctrl+q", "quit", "Quit")]
+                ("ctrl+t", "verify", "Verify"), ("ctrl+o", "open", "Open photo"), ("ctrl+q", "quit", "Quit")]
 
-    def __init__(self, name, folder, ip, port, bell=True, popups="name"):
+    def __init__(self, name, folder, host=None, bell=True, popups="name"):
         super().__init__()
-        self.args = (name, folder, ip, port)
+        self.args = (name, folder, host)
         self.bell_on, self.popups, self.unread = bell, popups, {}   # unread: Chat-Key -> Anzahl ungelesen
         self.last_popup = {}                                 # Chat-Key -> Zeitpunkt, gegen Popup-Flut
         self.contacts_file = folder / "contacts.json"
-        self.history, self.pending, self.current = {}, {}, None   # pending: target -> address
+        self.history, self.pending, self.current = {}, {}, None   # pending: Eingabe -> Host
+        self.images = {}                                     # Chat-Key -> Pfade empfangener Bilder
+        self.outbox = queue.Queue()                          # Sendungen, nacheinander im Hintergrund
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -192,54 +211,69 @@ class ChatApp(App):
             with Vertical():
                 yield Label("No chat selected", id="title", markup=False)
                 yield RichLog(wrap=True)
-                yield Input(placeholder="Message, then Enter", id="msg")
+                yield Input(placeholder="Message, or /img path, then Enter", id="msg")
 
     def on_mount(self):
         self.net = Net(self, *self.args)
         saved = json.loads(self.contacts_file.read_text()) if self.contacts_file.exists() else []
-        for kind, value in saved:
-            self.connect(kind, value)
+        seen = set()
+        for _, value in saved:                               # Art (ip/dns/mac/pipe) ist egal, nur der Wert zaehlt
+            if value not in seen:
+                seen.add(value)
+                self.connect(value)
         self.refresh_list()                                  # gespeicherte Gruppen sofort anzeigen
-        for target, args in ((self.net.listen, (self.net.sock,)), (self.net.listen, (self.net.disc,)),
-                             (self.net.announce, ()), (self.net.listen_pipe, ()), (self.knock, ())):
-            threading.Thread(target=target, args=args, daemon=True).start()
+        for target in (self.net.listen_pipe, self.knock, self.outbox_worker):
+            threading.Thread(target=target, daemon=True).start()
+
+    def on_unmount(self):
+        if hasattr(self, "net"):
+            self.net.close()                                 # temporaere Bilder loeschen
+
+    def outbox_worker(self):
+        """Sendungen der Reihe nach; Fehler landen als Meldung, nie als haengende Oberflaeche."""
+        while True:
+            job = self.outbox.get()
+            try:
+                job()
+            except Exception as e:
+                self.call_from_thread(self.notify, str(e), severity="error", markup=False)
 
     def knock(self):
         """Keep greeting manually added hosts (also reconnects after they restart)."""
         while True:
-            for addr in list(self.pending.values()):
+            for host in list(self.pending.values()):
                 try:
-                    self.net.hello(addr, ask=True)
+                    self.net.hello(host, ask=True)
                 except OSError:
                     pass
             time.sleep(5)
 
-    def connect(self, kind, value):
-        """Resolve in a background thread so a slow DNS does not freeze the UI."""
+    def connect(self, value):
+        """Resolve in a background thread so a slow lookup does not freeze the UI."""
         self.notify(f"Looking up {value} ...", markup=False)
-        threading.Thread(target=self.lookup, args=(kind, value), daemon=True).start()
+        threading.Thread(target=self.lookup, args=(value,), daemon=True).start()
 
-    def lookup(self, kind, value):
+    def lookup(self, value):
         start = time.time()
         try:
-            addr = resolve(kind, value)
-            self.net.hello(addr, ask=True)
+            host = resolve(value)
+            self.net.hello(host, ask=True)
         except (OSError, ValueError) as e:
             self.call_from_thread(self.notify, f"{value}: {e}", severity="error", markup=False)
             return
-        self.call_from_thread(self.added, f"{kind} {value}", addr, time.time() - start)
+        self.call_from_thread(self.added, value, host, time.time() - start)
 
-    def added(self, target, addr, seconds):
-        self.pending[target] = addr
-        self.contacts_file.write_text(json.dumps([t.split(" ", 1) for t in self.pending]))
-        self.notify(f"{target} -> {addr_label(addr)} ({seconds:.1f}s)", markup=False)
+    def added(self, value, host, seconds):
+        self.pending[value] = host
+        self.contacts_file.write_text(json.dumps([["pipe", v] for v in self.pending]))
+        self.notify(f"{value} -> {addr_label(host)} ({seconds:.1f}s)", markup=False)
         self.refresh_list()
 
     def refresh_list(self):
-        online = {tuple(p["addr"]) for p in list(self.net.peers.values())}
+        online = {short(p["addr"]) for p in list(self.net.peers.values())}
         rows = [(pid, self.net.label(pid)) for pid in list(self.net.peers)]
         rows += [("g:" + gid, f"# {g['name']} ({len(g['members'])})") for gid, g in list(self.net.groups.items())]
-        rows += [(None, f"{t} (waiting)") for t, a in self.pending.items() if tuple(a) not in online]
+        rows += [(None, f"{v} (waiting)") for v, h in self.pending.items() if short(h) not in online]
         view = self.query_one("#chats", ListView)
         view.clear()
         for key, text in rows:
@@ -273,6 +307,12 @@ class ChatApp(App):
             if self.bell_on:
                 self.bell()                                  # Windows Terminal: Ton + blinkende Taskleiste
             self.desktop_popup(key, name, text)
+
+    def image_received(self, key, sender, name, path):
+        """Empfangenes Bild: merken und wie eine Nachricht mit Ungelesen-Markierung melden."""
+        self.images.setdefault(key, []).append(path)
+        kb = max(1, os.path.getsize(path) // 1024)
+        self.incoming(key, sender, f"[photo] {name} ({kb} KB) - Ctrl+O to open")
 
     def desktop_popup(self, key, name, text):
         if self.popups == "off" or time.time() - self.last_popup.get(key, 0) < 3:
@@ -328,13 +368,9 @@ class ChatApp(App):
         if getattr(event.item, "key", None):
             self.show(event.item.key)
 
-    def send_group(self, gid, text):
-        """Fan-out im Hintergrund, Pipe-Verbindungen koennen dauern."""
-        try:
-            missed = self.net.send_group(gid, text)
-        except Exception as e:
-            self.call_from_thread(self.notify, str(e), severity="error", markup=False)
-            return
+    def delivered(self, key, line, missed):
+        """Im Hintergrund-Thread: Zeile anzeigen, und wer nicht erreicht wurde, melden."""
+        self.call_from_thread(self.add_line, key, line)
         if missed:
             names = [self.net.peers[p]["name"] if p in self.net.peers else f"#{p[:4]} (offline)" for p in missed]
             self.call_from_thread(self.notify, "Not delivered to: " + ", ".join(names),
@@ -347,15 +383,29 @@ class ChatApp(App):
         if not self.current:
             self.notify("Select a chat first")
             return
-        if self.current.startswith("g:"):
-            threading.Thread(target=self.send_group, args=(self.current[2:], text), daemon=True).start()
+        key = self.current
+        if text == "/img" or text.startswith("/img "):
+            path = text[4:].strip().strip("\"'")
+            if not path:
+                return self.notify("Usage: /img <path to a photo>")
+            line = f"me: [photo] {Path(path).name}"
+            if key.startswith("g:"):
+                def job():
+                    self.delivered(key, line, self.net.send_group_image(key[2:], path))
+            else:
+                def job():
+                    self.net.send_image(key, path)
+                    self.call_from_thread(self.add_line, key, line)
         else:
-            try:
-                self.net.send(self.current, text)
-            except OSError as e:
-                self.notify(str(e), severity="error", markup=False)
-                return
-        self.add_line(self.current, f"me: {text}")
+            line = f"me: {text}"
+            if key.startswith("g:"):
+                def job():
+                    self.delivered(key, line, self.net.send_group(key[2:], text))
+            else:
+                def job():
+                    self.net.send(key, text)
+                    self.call_from_thread(self.add_line, key, line)
+        self.outbox.put(job)
         event.input.value = ""
 
     def on_button_pressed(self, event):
@@ -371,7 +421,7 @@ class ChatApp(App):
     def action_add(self):
         def done(result):
             if result:
-                self.connect(*result)
+                self.connect(result)
         self.push_screen(AddChat(), done)
 
     def action_group(self):
@@ -387,6 +437,13 @@ class ChatApp(App):
                 threading.Thread(target=self.net.invite_group, args=(gid,), daemon=True).start()
                 self.show("g:" + gid)
         self.push_screen(NewGroup(peers), done)
+
+    def action_open(self):
+        paths = self.images.get(self.current)
+        if not paths:
+            return self.notify("No photo in this chat")
+        if not open_file(paths[-1]):
+            self.notify(f"Saved at {paths[-1]}", markup=False)
 
     def action_verify(self):
         pid = self.current
@@ -409,11 +466,9 @@ class ChatApp(App):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("name")
-    ap.add_argument("--ip", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=MSG_PORT)
     ap.add_argument("--dir", default=str(Path.home() / ".lanwhisper"))
     ap.add_argument("--no-bell", action="store_true", help="kein Klingelzeichen bei neuen Nachrichten")
     ap.add_argument("--popups", choices=("off", "name", "text"), default="name",
                     help="Windows-Popups: off, name (nur Absender, Standard) oder text (mit Nachrichtentext)")
     a = ap.parse_args()
-    ChatApp(a.name, Path(a.dir), a.ip, a.port, bell=not a.no_bell, popups=a.popups).run()
+    ChatApp(a.name, Path(a.dir), bell=not a.no_bell, popups=a.popups).run()

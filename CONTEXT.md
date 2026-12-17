@@ -1,64 +1,95 @@
 # LAN-Whisper — Projektkontext
 
 E2E-verschlüsselter Chat ausschließlich im lokalen Netzwerk (kein Server, kein Internet).
-Ziel: TUI mit Chatliste links, Unterhaltung rechts, "Add chat" per IP/DNS/MAC/Named-Pipe.
+Ziel: TUI mit Chatliste links, Unterhaltung rechts, "Add chat" per Hostname/IP/MAC.
+Transport ist ausschließlich die SMB Named Pipe `\\host\pipe\lanwhisper`. Die App läuft daher nur
+unter Windows; Linux/macOS können nicht chatten (die Tests laufen dort mit einem In-Memory-Ersatz).
 
 ## Dateien
 - `whisper.py` — Kernlogik: Identität (Ed25519, persistent in `~/.lanwhisper/identity.key`),
-  Schlüsseltausch pro Sitzung (X25519/NaCl Box), Discovery per UDP-Multicast (239.255.77.77:47777),
-  Nachrichten per UDP (Port 47778) oder SMB Named Pipe (`\\host\pipe\lanwhisper`).
-  Transport-Adressen sind getaggte Tupel: `("udp", (ip, port))` oder `("pipe", hostname)`.
+  Schlüsseltausch pro Sitzung (X25519/NaCl Box), Nachrichten über die Named Pipe.
+  Pipe wird mit expliziter ACL (SDDL `PIPE_SDDL`) erstellt, damit nicht-administrative Remote-Nutzer
+  schreiben dürfen. Beide Seiten brauchen eine Version mit dieser ACL.
+  Replay-Schutz ist ein Schiebefenster (1024) pro Peer, da jede Pipe-Verbindung in einem eigenen
+  Thread verarbeitet wird. Bilder werden in 32-KB-Stücken übertragen (jede Pipe-Nachricht < 100 KB).
+  Adressen sind einfache Host-Strings; `peers[pid]["addr"]` ist dieser String.
+  CLI: `--host` (eigener Hostname/IP) und `--dir`; im Chat `/add HOST`.
 - `tui.py` — Textual-Oberfläche. Chatliste links, Verlauf + Eingabe rechts.
-  `Ctrl+N` Add chat (IP/DNS/MAC/Pipe), `Ctrl+T` Fingerprint verifizieren, `Ctrl+Q`/Exit-Button beenden.
-  MAC-Auflösung nur über die ARP-Tabelle (`arp -a` / `ip neigh`), kein aktives Scannen.
+  `Ctrl+N` Add chat (Hostname, IP oder MAC), `Ctrl+G` neue Gruppe, `Ctrl+T` Fingerprint verifizieren,
+  `Ctrl+O` neuestes Foto des offenen Chats öffnen, `/img <Pfad>` Foto senden, `Ctrl+Q`/Exit-Button beenden.
+  MAC-Auflösung nur über die ARP-Tabelle (`arp -a` unter Windows, `ip neigh` sonst), kein aktives Scannen.
+  Eine MAC funktioniert nur für Hosts im selben Subnetz, die vorher angepingt wurden.
+- `run.ps1` — Windows-Start: Branch aktualisieren, Abhängigkeiten installieren, `tui.py` starten.
+- `run.sh` — gleicher Ablauf für Git Bash (Linux/macOS-Start ist nur zum Testen sinnvoll).
+- `tests/` — `fakenet.py` (In-Memory-Ersatz für den Pipe-Transport, jede Nachricht in einem neuen
+  Thread), `test_whisper.py` (Protokoll, Gruppen, Bilder), `test_tui.py` (TUI headless mit Textual Pilot).
+- `.gitignore`, `CONTEXT.md`, `README.md`.
 
-## Warum zwei Transportwege
-Im Firmennetz sind zwischen VLANs laut IT nur PING, SMB und RDP freigegeben, UDP wird geblockt
-(python.exe hat sogar eine explizite Block-Regel in der Windows-Firewall). SMB/Named Pipes sind
-dagegen freigegeben, daher läuft der Cross-VLAN-Fall darüber. Gleiches Subnetz nutzt weiterhin UDP
-mit Auto-Discovery.
+## Warum nur die Pipe
+Im Firmennetz sind zwischen VLANs laut IT nur PING, SMB und RDP freigegeben. UDP wird geblockt, und
+python.exe hat zusätzlich eine explizite Block-Regel in der Windows-Firewall. Der frühere UDP-Pfad
+mit Multicast-Auto-Discovery wurde deshalb vollständig entfernt. Named Pipes laufen über SMB und
+funktionieren daher auch über VLAN-Grenzen, sofern nur SMB/RDP/PING erlaubt ist.
 
 ## Verschlüsselung (unabhängig vom Transport)
 Jede Nachricht wird vor dem Versand mit NaCl `Box` (X25519 + XSalsa20-Poly1305) verschlüsselt;
 der Transport sieht nur noch Ciphertext. Peer-Identität = Ed25519-Fingerprint, manuell verifizierbar
 per `/fp`, `/verify` bzw. Strg+T in der TUI (Vergleich persönlich oder per Telefon).
 
+## Bilder
+- Nur JPEG, PNG, GIF und WebP, maximal 5 MB. Der Absender prüft Typ und Größe, der Empfänger prüft
+  alles unabhängig: Magic Bytes, SHA-256, Größe, bereinigter Dateiname.
+- Maximal 4 offene Übertragungen pro Peer, Timeout 120 s.
+- Empfangene Bilder liegen in einem Temp-Verzeichnis, das beim Beenden gelöscht wird.
+- Ctrl+O öffnet das neueste Foto des offenen Chats mit dem Standardprogramm.
+- Offen: keine EXIF-Entfernung, keine Vorschau im Terminal, keine Fortschrittsanzeige.
+- Alte Clients verwerfen die neuen Chunk-Nachrichten stillschweigend.
+
 ## Gruppen
 - Kein Gruppenschlüssel: Fan-out. Der Absender verschlüsselt jede Gruppennachricht einzeln für jedes
-  Mitglied (bestehende NaCl-Box) und schickt sie über den Transport, den er zu diesem Mitglied hat.
-  Dadurch auch cross-VLAN über Pipes, solange der Absender jedes Mitglied direkt erreicht.
+  Mitglied (bestehende NaCl-Box) und schickt sie über die Pipe an dieses Mitglied. Ein Gruppenfoto
+  wird deshalb einmal pro Mitglied hochgeladen. Der Fan-out funktioniert cross-VLAN, solange der
+  Absender jedes Mitglied direkt erreicht.
 - Gruppenbeschreibung (id, name, owner, members, v) ist vom Ersteller Ed25519-signiert; Mitglieder
   prüfen die Signatur, Änderungen nur vom Ersteller mit höherem `v`. Gespeichert in `groups.json`.
 - Verlorene Einladung: der Ersteller reicht sie nach, wenn ein Mitglied (wieder) auftaucht; kennt ein
   Mitglied eine Gruppe nicht, schickt es `need` und jedes Mitglied reicht die signierte Beschreibung nach.
 - TUI: `Ctrl+G` / "+ New group", Mitglieder nur aus aktuell bekannten Peers. Nicht erreichbare
   Mitglieder werden als "Not delivered to" gemeldet.
+- Gruppennachrichten haben keine Zustellbestätigung: "Not delivered" erkennt nur Verbindungsfehler
+  beim Senden, nicht, ob die Nachricht angekommen ist.
 - Offen: keine UI zum Ändern der Mitglieder (Protokoll kann es), jeder bekannte Peer kann dich in eine
-  Gruppe einladen (kein Opt-in), Gruppen-Fan-out ist unbestätigt wie UDP, Pipe-Pfad weiterhin ungetestet.
+  Gruppe einladen (kein Opt-in), der Pipe-Pfad ist nur mit dem Test-Ersatz geprüft.
 
 ## Benachrichtigungen (TUI)
 - Neue Nachricht in einem nicht geöffneten Chat (oder bei unfokussiertem Fenster): `* name [3]` in der
   Chatliste, Zähler im Fenstertitel `LAN-Whisper (3)`, Klingelzeichen (Windows Terminal: Ton + blinkende
   Taskleiste), dazu der bisherige Toast. Zähler verschwinden beim Öffnen des Chats bzw. bei Fokus.
+- Neue Fotos erscheinen als Zeile `[photo] name (N KB)`.
 - `--no-bell` schaltet das Klingelzeichen ab.
 - Windows-Popups (Toast über `powershell -EncodedCommand`, Titel/Text per Umgebungsvariablen, höchstens
   einer pro Chat alle 3 s): `--popups name` (Standard, nur Absender/Gruppe, Inhalt bleibt im Terminal),
-  `--popups text` (mit Nachrichtentext), `--popups off`. Unter Linux/macOS ohne Wirkung. Der Toast-Pfad
-  ist nur mit gemocktem Popen getestet, nicht auf echtem Windows.
+  `--popups text` (mit Nachrichtentext), `--popups off`. Der Toast-Pfad ist nur mit gemocktem Popen
+  getestet, nicht auf echtem Windows.
 - Fokus-Erkennung braucht ein Terminal mit Focus-Reporting (Windows Terminal kann das).
 
 ## Bekannte Lücken / offen
-- Named-Pipe-Transport ist nur Windows (per `multiprocessing.connection`, `family="AF_PIPE"`),
-  in der Entwicklungs-Sandbox (Linux) nicht lauffähig getestet — nur der UDP-Pfad wurde
-  automatisiert getestet (zwei lokale Instanzen, Senden/Empfangen/Verify liefen durch).
-  Named-Pipe-Pfad braucht echten Windows-zu-Windows-Test, idealerweise auch über die VLAN-Grenze.
+- Der Named-Pipe-Transport (`multiprocessing.connection`, `family="AF_PIPE"`) und die Pipe-ACL sind
+  nur Windows-Code und werden automatisiert nicht getestet. Alle automatisierten Tests laufen gegen
+  `tests/fakenet.py`. Pipe-Pfad, Bilder und Benachrichtigungen müssen von Hand auf zwei echten
+  Windows-Rechnern geprüft werden, idealerweise auch über die VLAN-Grenze.
 - Keine Forward Secrecy über einen Neustart hinaus (Sitzungsschlüssel wechselt erst beim Neustart).
-- UDP ist unbestätigt (kein Ack/Retry), Nachrichten können still verloren gehen.
-- Verlauf ist nur im Speicher, geht beim Beenden verloren. Kontakte (`contacts.json`) und
-  Identität/Verified-Liste bleiben in `~/.lanwhisper/` erhalten.
+- Gruppen- und Direktnachrichten haben keine Zustellbestätigung (kein Ack/Retry), Nachrichten können
+  still verloren gehen.
+- Verlauf ist nur im Speicher, geht beim Beenden verloren. Kontakte (`contacts.json`), Gruppen
+  (`groups.json`) und Identität/Verified-Liste bleiben in `~/.lanwhisper/` erhalten.
+- Bilder: keine EXIF-Entfernung, keine Vorschau, keine Fortschrittsanzeige.
 - Kein Security-Audit; Prototyp-Stand.
 
 ## Nächste sinnvolle Schritte
-- Named-Pipe-Transport auf zwei echten Windows-Rechnern testen, danach ggf. über VLAN-Grenze.
+- Pipe-Transport, Bildversand und Benachrichtigungen auf zwei echten Windows-Rechnern testen, danach
+  ggf. über die VLAN-Grenze.
+- Zustellbestätigungen (Acks) für Direkt- und Gruppennachrichten, mit Retry.
+- EXIF-Metadaten beim Senden von Fotos entfernen.
+- Fortschrittsanzeige für Bild-Übertragungen.
 - Optional: Lokale Nachrichtenhistorie persistieren (verschlüsselt auf Platte).
-- Optional: Bestätigungen/Zustellstatus für UDP-Nachrichten.
